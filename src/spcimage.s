@@ -496,9 +496,13 @@ table_fil:
 .if ECHO_ENABLE
   ldy echo_info
   sty flags
+  lda flags
+  ora #32          ; echo stays off until its buffer has been cleared
+  tay
 .else
   lda #32
   sta flags
+  ldy #32
 .endif
   lda #DSP_FLAGS
   stya DSPADDR
@@ -599,6 +603,10 @@ clear_echo_done:
   lda #DSP_RECHOVOL  ; overall output volume right
   stya DSPADDR
 skip_echo:
+  lda flags
+  ldx #DSP_FLAGS
+  stx DSPADDR
+  sta DSPDATA
 .endif
 
   lda #8000/TIMER_HZ  ; S-Pently will use 125 Hz
