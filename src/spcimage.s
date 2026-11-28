@@ -110,8 +110,8 @@ note_pitch_hi: .res chnum
 
 macroIns: .res 3
 
-volume_add: .res chnum
-vol_tick: .res chnum
+vol_speed_lo: .res chnum
+vol_speed_hi: .res chnum
 
 vibrato_param: .res chnum
 vibrato_phase: .res chnum
@@ -269,6 +269,8 @@ cursamp: .res chnum
 wave_dir:
   .res 4*8
 .assert (wave_dir - sample_dir) + 4*8 <= 1024, error, "wave directory exceeds sample directory block"
+
+vol_frac: .res chnum
 
 spc_entry:
   jsr initaddr
@@ -637,13 +639,14 @@ init_chan_loop:
   lda #$ff
   sta note_delay, x
   sta cut_dur, x
-  sta vol_tick, x
   sta isoff, x
   lda #0
   sta wav_length, x
   sta special, x
   sta didporta, x
-  sta volume_add, x
+  sta vol_speed_lo, x
+  sta vol_speed_hi, x
+  sta vol_frac, x
   sta ins, x
   sta inst_prev, x
   sta arp, x
@@ -1017,23 +1020,13 @@ effectF0:
 
 .if EFFECT_VOLSLIDE
 .macro add_0Axx
-  .local skip, skip2
 effectF3:
   get_patzp
   ldx ch
-  sta volume_add, x
-  cmp #0
-  bne skip2
-  lda vol_tick, x
-  ora #$80
-  sta vol_tick, x
+  sta vol_speed_lo, x
+  get_patzp
+  sta vol_speed_hi, x
   jmp begnote
-skip2:
-  lda vol_tick, x
-  and #3
-  sta vol_tick, x
-  jmp begnote
-skip:
 .endmacro
 .endif
 
@@ -1389,6 +1382,8 @@ check_fb:
   get_patzp
   ldx ch
   sta vol, x
+  lda #0
+  sta vol_frac, x
   jmp begnote
 :
 
@@ -2522,34 +2517,43 @@ note_delay_loop_end:
 .endif
 
 .if EFFECT_VOLSLIDE
-  ; this is for the 0Axx effect to work
+  ; 8.8 fixed-point volume slide: normal, fine and fast speeds all use
+  ; the same accumulator, so F3xx/F4xx are simply slower speeds.
   ldx #chnum-1
 vol_add_loop:
-  lda vol_tick, x
-  and #$80
-  bne vol_add_loop_end
-  lda vol_tick, x
-  and #3
-  sta vol_tick, x
-  incx vol_tick
-  ora volume_add, x
-  tay
-  lda vol_slide_lookup, y
+  lda vol_speed_lo, x
+  ora vol_speed_hi, x
+  beq vol_add_loop_end
+  lda vol_frac, x
   clc
-  adc vol, x
-  sta vol, x
-  and #$80
-  cmp #$80
-  bne :+
-  lda #0
-  sta vol, x
-  jmp vol_add_loop_end
-:
+  adc vol_speed_lo, x
+  sta vol_frac, x
   lda vol, x
-  cmp #$7f
-  bcc vol_add_loop_end
+  adc vol_speed_hi, x
+  sta temp+2
+  lda vol_speed_hi, x
+  bmi vol_slide_down
+  lda temp+2
+  cmp #$80
+  bcc vol_slide_store
   lda #$7f
   sta vol, x
+  jmp vol_slide_stop
+vol_slide_down:
+  lda temp+2
+  bmi vol_slide_zero
+vol_slide_store:
+  lda temp+2
+  sta vol, x
+  jmp vol_add_loop_end
+vol_slide_zero:
+  lda #0
+  sta vol, x
+vol_slide_stop:
+  lda #0
+  sta vol_speed_lo, x
+  sta vol_speed_hi, x
+  sta vol_frac, x
 vol_add_loop_end:
   dex
   bpl vol_add_loop
@@ -3582,43 +3586,6 @@ sub_pitch:
   ldy yt
   rts
 
-
-.if EFFECT_VOLSLIDE
-vol_slide_lookup:
-  .byte 0,0,0,0
-  .byte 1,0,0,0
-  .byte 1,0,1,0
-  .byte 1,1,1,0
-  .byte 1,1,1,1
-  .byte 2,1,1,1
-  .byte 2,1,2,1
-  .byte 2,2,2,1
-  .byte 2,2,2,2
-  .byte 3,2,2,2
-  .byte 3,2,3,2
-  .byte 3,3,3,2
-  .byte 3,3,3,3
-  .byte 4,3,3,3
-  .byte 4,3,4,3
-  .byte 4,4,4,4
-
-  .byte 000,000,000,000
-  .byte 255,000,000,000
-  .byte 255,000,255,000
-  .byte 255,255,255,000
-  .byte 255,255,255,255
-  .byte 254,255,255,255
-  .byte 254,255,254,255
-  .byte 254,254,254,255
-  .byte 254,254,254,254
-  .byte 253,254,254,254
-  .byte 253,254,253,254
-  .byte 253,253,253,254
-  .byte 253,253,253,253
-  .byte 252,253,253,253
-  .byte 252,253,252,253
-  .byte 252,252,252,252
-.endif
 
 .proc multiply_16bit_unsigned                                             
                 ; <T1 * <T2 = AAaa                                        

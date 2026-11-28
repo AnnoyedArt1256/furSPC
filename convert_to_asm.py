@@ -227,7 +227,7 @@ adsr_attack_used = 0x20 in _used_effects
 adsr_decay_used = 0x21 in _used_effects
 adsr_sustain_used = 0x22 in _used_effects
 adsr_release_used = 0x23 in _used_effects
-volslide_used = 0x0A in _used_effects or 0xFA in _used_effects
+volslide_used = any(cmd in (0x0A, 0xFA, 0xF3, 0xF4) for cmd in _used_effects)
 wave_effect_used = 0x10 in _used_effects
 noise_toggle_used = 0x11 in _used_effects
 noise_freq_effect_used = 0x1D in _used_effects
@@ -329,7 +329,7 @@ def comp(pat):
         elif pat[i] == 0xF0: i += 1
         elif pat[i] == 0xF1: i += 1
         elif pat[i] == 0xF2: i += 1
-        elif pat[i] == 0xF3: i += 2
+        elif pat[i] == 0xF3: i += 3
         elif pat[i] == 0xF4: i += 2
         elif pat[i] == 0xF5: i += 2
         elif pat[i] == 0xF6: i += 2
@@ -555,23 +555,25 @@ def conv_pattern(pattern):
                 new_byte = 1
                 temp.extend([0xE8, 0x80 | ((k[1] >> 1) & 0x7f)])
                 continue
-            if k[0] == 0x0A:
+            if k[0] in (0x0A, 0xFA, 0xF3, 0xF4):
                 new_byte = 1
-                if k[1] == 0:
-                    temp.extend([0xF3, 0])
-                elif k[1] < 0x10:
-                    temp.extend([0xF3, (k[1]|0x10)<<2])
+                value = k[1] & 0xFF
+                speed = 0
+                if k[0] == 0x0A:
+                    if value & 0x0F:
+                        speed = -(value & 0x0F) * 64
+                    elif value >> 4:
+                        speed = (value >> 4) * 64
+                elif k[0] == 0xFA:
+                    if value & 0x0F:
+                        speed = -(value & 0x0F) * 256
+                    elif value >> 4:
+                        speed = (value >> 4) * 256
+                elif k[0] == 0xF3:
+                    speed = value
                 else:
-                    temp.extend([0xF3, (k[1]>>4)<<2])
-                continue
-            if k[0] == 0xFA:
-                new_byte = 1
-                if k[1] == 0:
-                    temp.extend([0xF3, 0])
-                elif k[1] < 0x10:
-                    temp.extend([0xF3, (max(min(k[1]*5,15),0)|0x10)<<2])
-                else:
-                    temp.extend([0xF3, (max(min((k[1]>>4)*5,15),0)|0x10)<<2])
+                    speed = -value
+                temp.extend([0xF3, speed & 0xFF, (speed >> 8) & 0xFF])
                 continue
             if k[0] == 0xE1:
                 new_byte = 1

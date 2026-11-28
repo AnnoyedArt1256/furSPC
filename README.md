@@ -26,6 +26,9 @@ FINALLY, an SNES driver that is not total dogwater to use!
   * 82xx: set panning right
   * 09xx: set speed 1
   * 0Axx: volume slide
+  * FAxx: fast volume slide (4x 0Axx)
+  * F3xx: fine volume slide up
+  * F4xx: fine volume slide down
   * 0Bxx: jump to pattern
   * 0Dxx: jump to next pattern
   * 0Fxx: set speed 2
