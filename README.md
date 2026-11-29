@@ -21,14 +21,8 @@ FINALLY, an SNES driver that is not total dogwater to use!
   * 03xx: portamento
   * 04xx: vibrato
   * 08xx: set panning
-  * 80xx: set panning (linear)
-  * 81xx: set panning left
-  * 82xx: set panning right
   * 09xx: set speed 1
   * 0Axx: volume slide
-  * FAxx: fast volume slide (4x 0Axx)
-  * F3xx: fine volume slide up
-  * F4xx: fine volume slide down
   * 0Bxx: jump to pattern
   * 0Dxx: jump to next pattern
   * 0Fxx: set speed 2
@@ -41,6 +35,9 @@ FINALLY, an SNES driver that is not total dogwater to use!
   * 21xx: set decay (0 to 7)
   * 22xx: set sustain (0 to 7)
   * 23xx: set release (00 to 1F)
+  * 80xx: set panning (linear)
+  * 81xx: set panning (linear) left
+  * 82xx: set panning (linear) right
   * E1xx: note slide up
   * E2xx: note slide down
   * E5xx: note fine-pitch
@@ -49,6 +46,11 @@ FINALLY, an SNES driver that is not total dogwater to use!
   * E9xy: quick legato down (x: delay, y: semitones)
   * EAxx: legato
   * ECxx: note cut
+  * F3xx: fine volume slide up
+  * F4xx: fine volume slide down
+  * FAxx: fast volume slide (4x 0Axx)
+  * FDxx: set virtual tempo numerator
+  * FExx: set virtual tempo denominator
 
 when you've finished / want to test out this driver:
 * open the terminal/command prompt **to the furSPC directory**

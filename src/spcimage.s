@@ -127,6 +127,11 @@ nextpat: .res 1
 patind: .res 1
 jumppat: .res 1
 tick: .res 1
+.if VIRTUAL_TEMPO
+tempo_accum: .res 2
+tempo_num: .res 1
+tempo_den: .res 1
+.endif
 effects_temp: .res 2
 slide_amt: .res chnum
 slide_amt_sign: .res chnum
@@ -622,6 +627,15 @@ skip_echo:
   sta tick_speeds
   lda ticks_init+1
   sta tick_speeds+1
+.if VIRTUAL_TEMPO
+  lda #VIRTUAL_TEMPO_N
+  sta tempo_num
+  lda #VIRTUAL_TEMPO_D
+  sta tempo_den
+  lda #0
+  sta tempo_accum
+  sta tempo_accum+1
+.endif
 
   lda #0
   sta doMacroN
@@ -1221,9 +1235,9 @@ effect_nop:
 
 other_effects:
   lda effects_temp
-.if EFFECT_ADSR_A || EFFECT_ADSR_D || EFFECT_ADSR_S || EFFECT_ADSR_R
+.if EFFECT_ADSR_A || EFFECT_ADSR_D || EFFECT_ADSR_S || EFFECT_ADSR_R || EFFECT_VTEMPO
   cmp #$F9
-  beq adsr_dispatch
+  beq f9_dispatch
 .endif
 .if LEGATO_EFFECT
   cmp #$FA
@@ -1232,14 +1246,20 @@ other_effects:
 :
 .endif
   jmp check_fb
-.if EFFECT_ADSR_A || EFFECT_ADSR_D || EFFECT_ADSR_S || EFFECT_ADSR_R
-adsr_dispatch:
+.if EFFECT_ADSR_A || EFFECT_ADSR_D || EFFECT_ADSR_S || EFFECT_ADSR_R || EFFECT_VTEMPO
+f9_dispatch:
   get_patzp
   sta temp
   get_patzp
   sta temp+1
   ldx ch
   lda temp
+.if EFFECT_VTEMPO
+  cmp #4
+  beq vtempo_num
+  cmp #5
+  beq vtempo_den
+.endif
 .if EFFECT_ADSR_A
   beq adsr_attack
 .endif
@@ -1373,6 +1393,22 @@ adsr_release_direct:
   sta DSPADDR
   sta chE1, x
   sta DSPDATA
+  jmp begnote
+.endif
+
+.if EFFECT_VTEMPO
+vtempo_num:
+  lda temp+1
+  beq :+
+  sta tempo_num
+:
+  jmp begnote
+
+vtempo_den:
+  lda temp+1
+  beq :+
+  sta tempo_den
+:
   jmp begnote
 .endif
 
@@ -2440,6 +2476,54 @@ lin_vib_sub:
 .endif
 
 .proc playaddr
+.if VIRTUAL_TEMPO
+  ; Furnace's virtual tempo: accumulate the fraction on every hardware tick
+  ; and run a musical tick whenever it crosses the denominator. Only row
+  ; advancement is gated, so effects and macros still run at the timer rate.
+  lda tempo_accum
+  clc
+  adc tempo_num
+  sta tempo_accum
+  lda tempo_accum+1
+  adc #0
+  sta tempo_accum+1
+tempo_tick_loop:
+  lda tempo_accum+1
+  bne :+
+  lda tempo_accum
+  cmp tempo_den
+  bcs :+
+  jmp skipseq
+:
+  lda tempo_accum
+  sec
+  sbc tempo_den
+  sta tempo_accum
+  lda tempo_accum+1
+  sbc #0
+  sta tempo_accum+1
+
+  ldx tick_sel
+  inc tick
+  lda tick
+  cmp tick_speeds, x
+  bcs tempo_advance
+  jmp tempo_tick_loop
+
+tempo_advance:
+  lda #0
+  sta tick
+  ; Carry the remainder like Furnace does, but bound it so a fast ratio
+  ; cannot eventually wrap the 16-bit accumulator.
+  lda tempo_accum+1
+  cmp #4
+  bcc :+
+  lda #3
+  sta tempo_accum+1
+  lda #$ff
+  sta tempo_accum
+:
+.else
   ldx tick_sel
   inc tick
   lda tick
@@ -2449,6 +2533,7 @@ lin_vib_sub:
 :
   lda #0
   sta tick
+.endif
 
 advance_tick:
 

@@ -134,6 +134,15 @@ def _derive_playback_time(module: FurnaceModule) -> str:
     clock = float(subsong.timing.clock_speed or 60.0)
     if clock <= 0:
         clock = 60.0
+    try:
+        tempo_n, tempo_d = subsong.timing.virtual_tempo
+        tempo_n = max(1, int(tempo_n))
+        tempo_d = max(1, int(tempo_d))
+    except (TypeError, ValueError):
+        tempo_n = tempo_d = 150
+    # Virtual tempo changes the number of ticks a row lasts without changing
+    # the hardware tick rate, so it scales every row's duration.
+    tempo_scale = tempo_d / tempo_n
 
     def rows_at(order_index: int) -> int:
         return _pattern_rows(module, order_index)
@@ -159,7 +168,7 @@ def _derive_playback_time(module: FurnaceModule) -> str:
     for _ in range(1000000):
         if stopping:
             rows = rows_at(order_index)
-            seconds += speeds[row_number % len(speeds)] / clock
+            seconds += speeds[row_number % len(speeds)] * tempo_scale / clock
             row_number += 1
             row_index += 1
             if row_index >= rows:
@@ -178,7 +187,7 @@ def _derive_playback_time(module: FurnaceModule) -> str:
                 order_index = 0
             continue
 
-        seconds += speeds[row_number % len(speeds)] / clock
+        seconds += speeds[row_number % len(speeds)] * tempo_scale / clock
         row_number += 1
 
         jump_order = None
@@ -197,8 +206,8 @@ def _derive_playback_time(module: FurnaceModule) -> str:
                 if order_index + 1 < order_len:
                     jump_order = order_index + 1
                     jump_row = min(value, rows_at(jump_order) - 1)
-            elif command == 0x09 or command == 0x0F:
-                # Ignore tempo/speed changes for the default estimate.
+            elif command in (0x09, 0x0F, 0xFD, 0xFE):
+                # Ignore tempo/speed/virtual tempo changes for the estimate.
                 pass
 
         if stopping:
