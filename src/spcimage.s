@@ -245,9 +245,6 @@ panr: .res chnum
 ins: .res chnum
 inst_prev: .res chnum
 
-tick_speeds: .res 2
-tick_sel: .res 1
-
 didporta: .res chnum
 
 legato: .res chnum
@@ -276,6 +273,10 @@ wave_dir:
 .assert (wave_dir - sample_dir) + 4*8 <= 1024, error, "wave directory exceeds sample directory block"
 
 vol_frac: .res chnum
+
+tick_speeds: .res 16
+speed_count: .res 1
+speed_index: .res 1
 
 spc_entry:
   jsr initaddr
@@ -620,13 +621,17 @@ skip_echo:
   sta TIMEREN
   lda TIMERVAL
 
-  lda #1
-  sta tick_sel
+  lda #SPEED_COUNT
+  sta speed_count
+  lda #SPEED_COUNT-1
+  sta speed_index
 
-  lda ticks_init
-  sta tick_speeds
-  lda ticks_init+1
-  sta tick_speeds+1
+  ldx #SPEED_COUNT-1
+:
+  lda ticks_init, x
+  sta tick_speeds, x
+  dex
+  bpl :-
 .if VIRTUAL_TEMPO
   lda #VIRTUAL_TEMPO_N
   sta tempo_num
@@ -2503,7 +2508,7 @@ tempo_tick_loop:
   sbc #0
   sta tempo_accum+1
 
-  ldx tick_sel
+  ldx speed_index
   inc tick
   lda tick
   cmp tick_speeds, x
@@ -2524,7 +2529,7 @@ tempo_advance:
   sta tempo_accum
 :
 .else
-  ldx tick_sel
+  ldx speed_index
   inc tick
   lda tick
   cmp tick_speeds, x
@@ -2538,9 +2543,13 @@ tempo_advance:
 advance_tick:
 
 
-  lda tick_sel
-  eor #1
-  sta tick_sel
+  inc speed_index
+  lda speed_index
+  cmp speed_count
+  bcc :+
+  lda #0
+  sta speed_index
+:
   lda #0
   sta delay_do
   ; advances each channel's pattern data one by one
