@@ -463,11 +463,11 @@ def compress_loops(data, starts):
             i += 1
     return out, used
 
-def patch_ed_skips(data, starts, origins, ed_positions):
+def patch_ed_skips(data, starts, origins, ed_rows):
     """Fill the ED skip arguments with the distance to the next row."""
     output_index = {source: index for index, source in enumerate(origins)}
     boundaries = sorted(set([0, len(data)] + [start for start in starts if 0 <= start <= len(data)]))
-    for source in ed_positions:
+    for source, duration_source in ed_rows:
         index = output_index.get(source)
         if index is None:
             continue
@@ -476,13 +476,19 @@ def patch_ed_skips(data, starts, origins, ed_positions):
             if boundary >= index + 4:
                 end = boundary
                 break
-        skip = max(0, min(0xFFFF, end - (index + 4)))
+        # If the compressed stream kept this row's duration byte, point at
+        # it so the normal advance consumes it. Otherwise the next row starts
+        # immediately, matching comp's omission of a default duration of 1.
+        skip = end - (index + 4)
+        if duration_source in output_index:
+            skip -= 1
+        skip = max(0, min(0xFFFF, skip))
         data[index + 2] = skip & 0xFF
         data[index + 3] = (skip >> 8) & 0xFF
 
 def conv_pattern(pattern):
     out = [0]
-    ed_positions = []
+    ed_rows = []
     oldtemp = [0,0]
     r = 0
     bitind = 0
@@ -732,25 +738,29 @@ def conv_pattern(pattern):
             temp.append(0)
         temp_base = len(out)
         out.extend(temp)
-        for bound in ed_temp_indices:
-            ed_positions.append(temp_base + bound)
         durpass = False
         if out[-1] >= 63:
             out.append(0)
         if has0Dxx > -1:
             out[-1] += 1
+            duration_index = len(out) - 1
+            for bound in ed_temp_indices:
+                ed_rows.append((temp_base + bound, duration_index))
             if out[0] == 0:
                 out = out[1:]
-                ed_positions = [pos - 1 for pos in ed_positions]
+                ed_rows = [(ed - 1, dur - 1) for ed, dur in ed_rows]
             out.extend([0xFF, has0Dxx])
-            return out, ed_positions
+            return out, ed_rows
         out[-1] += 1
+        duration_index = len(out) - 1
+        for bound in ed_temp_indices:
+            ed_rows.append((temp_base + bound, duration_index))
         r += 1
     out.extend([0xFF, 0])
     if out[0] == 0:
         out = out[1:]
-        ed_positions = [pos - 1 for pos in ed_positions]
-    return out, ed_positions
+        ed_rows = [(ed - 1, dur - 1) for ed, dur in ed_rows]
+    return out, ed_rows
 
 f = open("src/song.s","w")
 
@@ -1609,10 +1619,10 @@ for i in range(chnum):
     for p in avail_patterns:
         patnum = p.index
         #print(patnum,i)
-        pat_raw, ed_positions = conv_pattern(p)
+        pat_raw, ed_rows = conv_pattern(p)
         pat_data, pat_starts, pat_origins = comp(pat_raw)
-        if ed_positions:
-            patch_ed_skips(pat_data, pat_starts, pat_origins, ed_positions)
+        if ed_rows:
+            patch_ed_skips(pat_data, pat_starts, pat_origins, ed_rows)
         else:
             pat_data, _ = compress_loops(pat_data, pat_starts)
         g = str(pat_data)[1:-1]
