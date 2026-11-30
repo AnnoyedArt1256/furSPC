@@ -277,6 +277,11 @@ vol_frac: .res chnum
 tick_speeds: .res 16
 speed_count: .res 1
 speed_index: .res 1
+.if EFFECT_NOTE_DELAY
+delay_ptr: .res chnum*2
+delay_save_pat: .res 2
+delay_save_dur: .res 1
+.endif
 
 spc_entry:
   jsr initaddr
@@ -1016,15 +1021,49 @@ effectEC:
 effectEE:
   lda delay_do
   beq skip_delay2
+  ; delayed replay: consume delay and skip arguments
+  get_patzp
+  get_patzp
   get_patzp
   jmp begnote
 skip_delay2:
-  get_patzp
+  get_patzp          ; delay
+  sta temp+4
+  get_patzp          ; distance to next row, low
+  sta temp
+  get_patzp          ; distance to next row, high
+  sta temp+1
+
   ldx ch
+  lda temp+4
+  cmp #0
+  beq skip_delay_now
+  cmp #$ff
+  bne :+
+  lda #$fe
+  sta temp+4
+:
+  txa
+  asl a
+  tay
+  lda patseq, y
+  sta delay_ptr, y
+  lda patseq+1, y
+  sta delay_ptr+1, y
+  clc
+  lda patzp
+  adc temp
+  sta patseq, y
+  lda patzp+1
+  adc temp+1
+  sta patseq+1, y
+  lda temp+4
   sta note_delay, x
   lda #1
   sta dur, x
   rts
+skip_delay_now:
+  jmp begnote
 .endmacro
 .endif
 
@@ -2598,7 +2637,8 @@ skipseq:
   sta delay_do
 
 .if EFFECT_NOTE_DELAY
-  ; support for EDxx
+  ; EDxx delays a row. Replay it from the saved row pointer so it can happen
+  ; after later rows without disturbing the channel's main pattern pointer.
   ldx #chnum-1
 note_delay_loop:
   stx ch
@@ -2608,10 +2648,41 @@ note_delay_loop:
   decx note_delay
   lda note_delay, x
   cmp #0
-  beq :+
+  beq note_delay_fire
   jmp note_delay_loop_end
-:
+
+note_delay_fire:
+  ldx ch
+  txa
+  asl a
+  tay
+  lda patseq, y
+  sta delay_save_pat
+  lda patseq+1, y
+  sta delay_save_pat+1
+  lda dur, x
+  sta delay_save_dur
+  lda delay_ptr, y
+  sta patseq, y
+  lda delay_ptr+1, y
+  sta patseq+1, y
+  lda #1
+  sta dur, x
+  lda #$ff
+  sta delay_do
   jsr advance
+  ldx ch
+  txa
+  asl a
+  tay
+  lda delay_save_pat
+  sta patseq, y
+  lda delay_save_pat+1
+  sta patseq+1, y
+  lda delay_save_dur
+  sta dur, x
+  lda #$ff
+  sta note_delay, x
 note_delay_loop_end:
   ldx ch
   dex

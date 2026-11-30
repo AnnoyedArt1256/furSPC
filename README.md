@@ -46,6 +46,7 @@ FINALLY, an SNES driver that is not total dogwater to use!
   * E9xy: quick legato down (x: delay, y: semitones)
   * EAxx: legato
   * ECxx: note cut
+  * EDxx: note delay (may cross into following rows)
   * F3xx: fine volume slide up
   * F4xx: fine volume slide down
   * FAxx: fast volume slide (4x 0Axx)

@@ -345,6 +345,7 @@ def comp(pat):
     i = 0
     o = []
     starts = []
+    origins = []
     n = 0
     while i < len(pat):
         j = i
@@ -370,7 +371,7 @@ def comp(pat):
         elif pat[i] == 0xEB: i += 2
         elif pat[i] == 0xEC: i += 2
         elif pat[i] == 0xED: i += 2
-        elif pat[i] == 0xEE: i += 2
+        elif pat[i] == 0xEE: i += 4
         elif pat[i] == 0xEF: i += 1
         elif pat[i] == 0xF0: i += 1
         elif pat[i] == 0xF1: i += 1
@@ -397,16 +398,19 @@ def comp(pat):
             k = 1
             if n == 0:
                 o.append(pat[i])
+                origins.append(i)
             elif pat[i] > 1:
                 o.append(pat[i]-1)
+                origins.append(i)
             #print(i,pat[i])
             i += 1
             starts.append(len(o))
         n = max(n-1,0)
         if k == 0:
             o.extend(pat[j:i])
+            origins.extend(range(j, i))
     #print(pat,"\n",o,"\n")
-    return o, starts
+    return o, starts, origins
 
 def compress_loops(data, starts):
     """
@@ -459,14 +463,33 @@ def compress_loops(data, starts):
             i += 1
     return out, used
 
+def patch_ed_skips(data, starts, origins, ed_positions):
+    """Fill the ED skip arguments with the distance to the next row."""
+    output_index = {source: index for index, source in enumerate(origins)}
+    boundaries = sorted(set([0, len(data)] + [start for start in starts if 0 <= start <= len(data)]))
+    for source in ed_positions:
+        index = output_index.get(source)
+        if index is None:
+            continue
+        end = len(data)
+        for boundary in boundaries:
+            if boundary >= index + 4:
+                end = boundary
+                break
+        skip = max(0, min(0xFFFF, end - (index + 4)))
+        data[index + 2] = skip & 0xFF
+        data[index + 3] = (skip >> 8) & 0xFF
+
 def conv_pattern(pattern):
     out = [0]
+    ed_positions = []
     oldtemp = [0,0]
     r = 0
     bitind = 0
     oldins = -1
     for row in pattern.data:
         temp = []
+        ed_temp_indices = []
         notnote = 0
         new_byte = 0
         if row.instrument != 65535 and oldins != row.instrument:
@@ -643,7 +666,10 @@ def conv_pattern(pattern):
                 continue
             if k[0] == 0xED:
                 new_byte = 1
-                temp.extend([0xEE, k[1]])
+                # Two placeholder bytes are filled with the distance to the
+                # next row in the final pattern data (see patch_ed_skips).
+                ed_temp_indices.append(len(temp))
+                temp.extend([0xEE, k[1], 0, 0])
                 continue
             if k[0] == 0xEA:
                 new_byte = 1
@@ -704,20 +730,27 @@ def conv_pattern(pattern):
 
         if new_byte == 1:
             temp.append(0)
+        temp_base = len(out)
         out.extend(temp)
+        for bound in ed_temp_indices:
+            ed_positions.append(temp_base + bound)
         durpass = False
         if out[-1] >= 63:
             out.append(0)
         if has0Dxx > -1:
             out[-1] += 1
-            if out[0] == 0: out = out[1:]
+            if out[0] == 0:
+                out = out[1:]
+                ed_positions = [pos - 1 for pos in ed_positions]
             out.extend([0xFF, has0Dxx])
-            return out
+            return out, ed_positions
         out[-1] += 1
         r += 1
     out.extend([0xFF, 0])
-    if out[0] == 0: out = out[1:]
-    return out
+    if out[0] == 0:
+        out = out[1:]
+        ed_positions = [pos - 1 for pos in ed_positions]
+    return out, ed_positions
 
 f = open("src/song.s","w")
 
@@ -1576,8 +1609,12 @@ for i in range(chnum):
     for p in avail_patterns:
         patnum = p.index
         #print(patnum,i)
-        pat_data, pat_starts = comp(conv_pattern(p))
-        pat_data, _ = compress_loops(pat_data, pat_starts)
+        pat_raw, ed_positions = conv_pattern(p)
+        pat_data, pat_starts, pat_origins = comp(pat_raw)
+        if ed_positions:
+            patch_ed_skips(pat_data, pat_starts, pat_origins, ed_positions)
+        else:
+            pat_data, _ = compress_loops(pat_data, pat_starts)
         g = str(pat_data)[1:-1]
         label = "patCH"+str(i)+"N"+str(patnum)
         if g in pattern_dups:
