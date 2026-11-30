@@ -1435,7 +1435,7 @@ adsr_release_direct:
   xcn a
   ora #6
   sta DSPADDR
-  sta chE1, x
+  lda chE1, x
   sta DSPDATA
   jmp begnote
 .endif
