@@ -291,7 +291,7 @@ sample_delta: .res chnum
 ; The runtime synth owns one 16-sample BRR buffer per channel and one
 ; output array per channel. WS_MAX_WIDTH is the widest instrument in use.
 ws_pos: .res chnum
-ws_tick_div: .res 1
+ws_anim_odd: .res 1
 .if WS_USE_STAGE
 ws_stage_lo: .res chnum
 ws_stage_hi: .res chnum
@@ -3791,14 +3791,9 @@ ws_note_reset:
 
 ; One tick of the synth, per active dynamic channel.
 ws_synth_tick:
-  lda ws_tick_div
-  beq ws_tick_run
-  dec a
-  sta ws_tick_div
-  rts
-ws_tick_run:
-  lda #2
-  sta ws_tick_div
+  lda ws_anim_odd
+  eor #1
+  sta ws_anim_odd
   lda #chnum-1
   sta ch
 ws_tick_loop:
@@ -3954,10 +3949,6 @@ ws_effect_update:
   tay
   lda insWSSpeed, y
   inc a
-  cmp #8
-  bcc :+
-  lda #8
-:
   sta ws_cnt
   lda ws_pos, x
   sta ws_oidx
@@ -4308,6 +4299,16 @@ ws_eff_chorus_loop_done:
 
 .if WS_EFFECT_FADE
 ws_eff_fade:
+  lda ws_anim_odd
+  bne :+
+  jmp ws_effect_done
+:
+  lda ws_cnt
+  cmp #2
+  bcc ws_eff_fade_ok
+  lda #2
+  sta ws_cnt
+ws_eff_fade_ok:
   lda ins, x
   tay
   lda insWSP1, y
@@ -4693,6 +4694,10 @@ ws_pm_build_loop:
   rts
 
 ws_eff_phasemod:
+  lda ws_anim_odd
+  bne :+
+  jmp ws_effect_done
+:
   lda ins, x
   tay
   lda insWSP1, y
@@ -4703,6 +4708,12 @@ ws_eff_phasemod:
   sta ws_stage_tmp
   lda ws_stage_hi, x
   sta ws_stage_tmp+1
+  lda ws_cnt
+  cmp #2
+  bcc ws_eff_pm_ok
+  lda #2
+  sta ws_cnt
+ws_eff_pm_ok:
   lda ws_oidx
   lsr a
   lsr a
