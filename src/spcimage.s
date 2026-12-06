@@ -315,7 +315,19 @@ ws_outptr_hi: .res chnum
 ws_brrptr_lo: .res chnum
 ws_brrptr_hi: .res chnum
 ws_dirty: .res chnum
+ws_dirty_lo: .res chnum
+ws_dirty_hi: .res chnum
+ws_blkidx: .res 1
 ws_duty_prev: .res chnum
+ws_bit_table:
+  .byte 1, 2, 4, 8, 16, 32, 64, 128
+.if WS_EFFECT_PHASEMOD
+ws_pm_mod: .res 16
+ws_pm_v: .res 1
+ws_pm_factor: .res 1
+ws_pm_cache_lo: .res chnum
+ws_pm_cache_hi: .res chnum
+.endif
 ws_ins: .res chnum
 ws_buf: .res WS_BUF_TOTAL
 ws_out: .res WS_OUT_TOTAL
@@ -3135,9 +3147,9 @@ note_tick_loop:
   bpl :-
 
   ; macro tiem
-.repeat chnum, I
-  lda #I
-  sta ch
+  ldx #chnum-1
+macro_chan_loop:
+  stx ch
 .if MACRO_ARP
   jsr insarp
 .endif
@@ -3157,7 +3169,8 @@ note_tick_loop:
   jsr inspanl
   jsr inspanr
 .endif
-.endrepeat
+  dex
+  bpl macro_chan_loop
 .if WAVE_SYNTH
   jsr ws_synth_tick
 .endif
@@ -3597,16 +3610,20 @@ ws_copy_wave1_out:
   lda #0
   sta ws_oidx
 ws_copy_block:
-  .repeat 16, J
-    ldy ws_oidx
-    lda (<ws_p1), y
-    sta (<ws_outp), y
-    inc ws_oidx
-  .endrepeat
+  ldy ws_oidx
+  lda (<ws_p1), y
+  sta (<ws_outp), y
+  inc ws_oidx
+  lda ws_oidx
+  and #15
+  bne ws_copy_block
   dec ws_cnt
   beq ws_copy_block_done
   jmp ws_copy_block
 ws_copy_block_done:
+  lda #$ff
+  sta ws_dirty_lo, x
+  sta ws_dirty_hi, x
   rts
 
 ; Convert output array to a looping BRR buffer for this channel.
@@ -3624,7 +3641,24 @@ ws_write_brr_ch:
   lda #0
   sta ws_bidx
   sta ws_oidx
+  sta ws_blkidx
 ws_brr_block:
+  lda ws_blkidx
+  cmp #8
+  bcs ws_brr_hi
+  tay
+  lda ws_bit_table, y
+  and ws_dirty_lo, x
+  beq ws_brr_skip_block
+  bra ws_brr_do_block
+ws_brr_hi:
+  sec
+  sbc #8
+  tay
+  lda ws_bit_table, y
+  and ws_dirty_hi, x
+  beq ws_brr_skip_block
+ws_brr_do_block:
   lda ws_cnt
   cmp #1
   beq ws_brr_last_block
@@ -3633,32 +3667,54 @@ ws_brr_block:
   sta (<ws_bp), y
 ws_brr_last_block:
   inc ws_bidx
-  .repeat 8, J
-    ldy ws_oidx
-    lda (<ws_outp), y
-    sec
-    sbc #8
-    and #15
-    asl a
-    asl a
-    asl a
-    asl a
-    sta ws_tmp
-    inc ws_oidx
-    ldy ws_oidx
-    lda (<ws_outp), y
-    sec
-    sbc #8
-    and #15
-    ora ws_tmp
-    ldy ws_bidx
-    sta (<ws_bp), y
-    inc ws_bidx
-    inc ws_oidx
-  .endrepeat
+  lda #8
+  sta ws_tmp+1
+ws_brr_pair_loop:
+  ldy ws_oidx
+  lda (<ws_outp), y
+  sec
+  sbc #8
+  and #15
+  asl a
+  asl a
+  asl a
+  asl a
+  sta ws_tmp
+  inc ws_oidx
+  ldy ws_oidx
+  lda (<ws_outp), y
+  sec
+  sbc #8
+  and #15
+  ora ws_tmp
+  ldy ws_bidx
+  sta (<ws_bp), y
+  inc ws_bidx
+  inc ws_oidx
+  dec ws_tmp+1
+  bne ws_brr_pair_loop
   dec ws_cnt
   beq ws_brr_block_done
+  inc ws_blkidx
   jmp ws_brr_block
+ws_brr_skip_block:
+  lda ws_bidx
+  clc
+  adc #9
+  sta ws_bidx
+  lda ws_oidx
+  clc
+  adc #16
+  sta ws_oidx
+  inc ws_blkidx
+  dec ws_cnt
+  beq ws_brr_skip_done
+  jmp ws_brr_block
+ws_brr_skip_done:
+  lda #0
+  sta ws_dirty_lo, x
+  sta ws_dirty_hi, x
+  rts
 ws_brr_block_done:
   lda ws_bidx
   sec
@@ -3666,6 +3722,9 @@ ws_brr_block_done:
   tay
   lda #$b3
   sta (<ws_bp), y
+  lda #0
+  sta ws_dirty_lo, x
+  sta ws_dirty_hi, x
   rts
 
 ; Initialize or preserve synth state for a new note. x=channel, y=instrument.
@@ -3682,7 +3741,12 @@ ws_note_reset:
 .if WS_USE_STAGE
   sta ws_stage_lo, x
   sta ws_stage_hi, x
+.if WS_EFFECT_PHASEMOD
+  lda #$ff
+  sta ws_pm_cache_hi, x
 .endif
+.endif
+  lda #0
 .if WS_USE_DIR
   sta ws_dir, x
 .endif
@@ -3775,20 +3839,46 @@ ws_tick_update:
 ws_tick_next:
   ldx ch
   lda ws_dirty, x
-  bne :+
-  jmp ws_tick_nodirty
-:
+  beq :+
   jsr ws_write_brr_ch
   ldx ch
   lda #0
   sta ws_dirty, x
+:
 ws_tick_nodirty:
   dec ch
-  bpl ws_tick_loop
+  bmi ws_tick_done
+  jmp ws_tick_loop
+ws_tick_done:
   rts
 
 ; Advance pos and report wrap in carry.
 ws_advance_pos:
+  lda ws_oidx
+  inc a
+  and #15
+  bne ws_adv_no_mark
+  pha
+  lda ws_oidx
+  inc a
+  lsr a
+  lsr a
+  lsr a
+  lsr a
+  tay
+  cpy #8
+  bcs ws_adv_hi
+  lda ws_bit_table, y
+  ora ws_dirty_lo, x
+  sta ws_dirty_lo, x
+  bra ws_adv_marked
+ws_adv_hi:
+  lda ws_bit_table, y
+  ora ws_dirty_hi, x
+  sta ws_dirty_hi, x
+ws_adv_marked:
+  pla
+ws_adv_no_mark:
   inc ws_oidx
   lda ws_wrap, x
   beq ws_advance_full
@@ -3828,6 +3918,7 @@ ws_mod_width:
   sta temp
   lda #0
   sta temp+1
+  lda temp
   rts
 ws_mod_256:
   lda temp
@@ -4542,26 +4633,19 @@ ws_eff_mix_loop_done:
 .endif
 
 .if WS_EFFECT_PHASEMOD
-ws_eff_phasemod:
-  lda ins, x
-  tay
-  lda insWSP1, y
-  sta ws_tmp
-  lda insWSP2, y
-  sta ws_tmp+1
-  lda ws_stage_lo, x
-  sta ws_stage_tmp
-  lda ws_stage_hi, x
-  sta ws_stage_tmp+1
-ws_eff_phasemod_loop:
+; Build the 16-entry phase-mod shift table for the current stage. The
+; per-position path then only needs one multiply-free lookup.
+ws_pm_build:
   lda ws_tmp+1
   sec
   sbc ws_stage_tmp
-  sta T1
-  ldy ws_oidx
-  lda (<ws_p2), y
+  sta ws_pm_factor
+  lda #0
+  sta ws_pm_v
+ws_pm_build_loop:
+  lda ws_pm_v
   tay
-  lda T1
+  lda ws_pm_factor
   mul ya
   sta T2
   sty T2+1
@@ -4587,15 +4671,93 @@ ws_eff_phasemod_loop:
   lda PRODUCT+1
   sta temp+1
   jsr ws_mod_width
-  sta T1
-  lda T1
+  ldy ws_pm_v
+  sta ws_pm_mod, y
+  inc ws_pm_v
+  lda ws_pm_v
+  cmp #16
+  bne ws_pm_build_loop
+  rts
+
+ws_eff_phasemod:
+  lda ins, x
+  tay
+  lda insWSP1, y
+  sta ws_tmp
+  lda insWSP2, y
+  sta ws_tmp+1
+  lda ws_stage_lo, x
+  sta ws_stage_tmp
+  lda ws_stage_hi, x
+  sta ws_stage_tmp+1
+  lda ws_oidx
+  lsr a
+  lsr a
+  lsr a
+  lsr a
+  tay
+  cpy #8
+  bcs ws_eff_pm_markhi
+  lda ws_bit_table, y
+  ora ws_dirty_lo, x
+  sta ws_dirty_lo, x
+  bra ws_eff_pm_marked
+ws_eff_pm_markhi:
+  lda ws_bit_table, y
+  ora ws_dirty_hi, x
+  sta ws_dirty_hi, x
+ws_eff_pm_marked:
+  lda ws_cnt
+  cmp #8
+  bcc ws_eff_pm_ok
+  lda #8
+  sta ws_cnt
+ws_eff_pm_ok:
+  lda ws_stage_lo, x
+  cmp ws_pm_cache_lo, x
+  bne ws_eff_pm_rebuild
+  lda ws_stage_hi, x
+  cmp ws_pm_cache_hi, x
+  beq ws_eff_phasemod_loop
+ws_eff_pm_rebuild:
+  jsr ws_pm_build
+  lda ws_stage_lo, x
+  sta ws_pm_cache_lo, x
+  lda ws_stage_hi, x
+  sta ws_pm_cache_hi, x
+ws_eff_phasemod_loop:
+  ldy ws_oidx
+  lda (<ws_p2), y
+  tay
+  lda ws_pm_mod, y
   clc
   adc ws_oidx
   sta temp
   lda #0
   adc #0
   sta temp+1
-  jsr ws_mod_width
+  lda ws_wrap, x
+  beq ws_eff_phasemod_mod256
+  lda temp+1
+  bne ws_eff_phasemod_sub
+  lda temp
+  cmp ws_wrap, x
+  bcc ws_eff_phasemod_index
+ws_eff_phasemod_sub:
+  lda temp
+  sec
+  sbc ws_wrap, x
+  sta temp
+  lda temp+1
+  sbc #0
+  sta temp+1
+  jmp ws_eff_phasemod_index
+ws_eff_phasemod_mod256:
+  lda temp+1
+  beq ws_eff_phasemod_index
+  dec temp+1
+ws_eff_phasemod_index:
+  lda temp
   sta T1
   ldy T1
   lda (<ws_p1), y
@@ -4627,6 +4789,11 @@ ws_eff_phasemod_store:
   sta ws_stage_tmp
   lda temp+1
   sta ws_stage_tmp+1
+  jsr ws_pm_build
+  lda ws_stage_tmp
+  sta ws_pm_cache_lo, x
+  lda ws_stage_tmp+1
+  sta ws_pm_cache_hi, x
 ws_eff_phasemod_nowrap:
   dec ws_cnt
   beq ws_eff_phasemod_loop_done
