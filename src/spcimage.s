@@ -84,9 +84,6 @@ DSP_ECHODEL  = $7D
 .export sample_dir, spc_entry
 
 .segment "SPCZEROPAGE"
-sample_mapped: .res chnum
-sample_delta: .res chnum
-
 kon_mirror: .res 1
 koff_mirror: .res 1
 .if SNES_ENV_REL || SNES_ENV_DEC || SNES_ENV_EXP
@@ -155,6 +152,22 @@ legato_amt: .res chnum
 .endif
 .if PORTA_NOTE
 porta_gate: .res 1
+.endif
+
+.if WAVE_SYNTH
+ws_outp: .res 2
+ws_p1: .res 2
+.if WS_USE_WAVE2
+ws_p2: .res 2
+.endif
+ws_bp: .res 2
+ws_cnt: .res 1
+ws_oidx: .res 1
+ws_bidx: .res 1
+ws_tmp: .res 2
+.if WS_USE_STAGE
+ws_stage_tmp: .res 2
+.endif
 .endif
 
 .segment "SPCIMAGE"
@@ -270,7 +283,47 @@ cursamp: .res chnum
 .align 4
 wave_dir:
   .res 4*8
+sample_mapped: .res chnum
+sample_delta: .res chnum
 .assert (wave_dir - sample_dir) + 4*8 <= 1024, error, "wave directory exceeds sample directory block"
+
+.if WAVE_SYNTH
+; The runtime synth owns one 16-sample BRR buffer per channel and one
+; output array per channel. WS_MAX_WIDTH is the widest instrument in use.
+ws_pos: .res chnum
+.if WS_USE_STAGE
+ws_stage_lo: .res chnum
+ws_stage_hi: .res chnum
+.endif
+.if WS_USE_DIR
+ws_dir: .res chnum
+.endif
+ws_div: .res chnum
+ws_wl16: .res chnum
+ws_wrap: .res chnum
+.if WS_USE_MOD2
+ws_wrapflag: .res 1
+.endif
+ws_ptr1_lo: .res chnum
+ws_ptr1_hi: .res chnum
+.if WS_USE_WAVE2
+ws_ptr2_lo: .res chnum
+ws_ptr2_hi: .res chnum
+.endif
+ws_outptr_lo: .res chnum
+ws_outptr_hi: .res chnum
+ws_brrptr_lo: .res chnum
+ws_brrptr_hi: .res chnum
+ws_dirty: .res chnum
+ws_duty_prev: .res chnum
+ws_ins: .res chnum
+ws_buf: .res WS_BUF_TOTAL
+ws_out: .res WS_OUT_TOTAL
+ws_zero_raw:
+  .byte 0
+ws_dummy_brr:
+  .byte $b3, 0, 0, 0, 0, 0, 0, 0, 0
+.endif
 
 vol_frac: .res chnum
 
@@ -327,6 +380,14 @@ on_ch:
     ldx xt
     lda #$ff
     sta sample_mapped, x
+.if WAVE_SYNTH
+    lda ins, x
+    tay
+    lda insWSDyn, y
+    beq :+
+    jsr ws_note_on
+:
+.endif
     pla
     rts
 
@@ -3097,6 +3158,9 @@ note_tick_loop:
   jsr inspanr
 .endif
 .endrepeat
+.if WAVE_SYNTH
+  jsr ws_synth_tick
+.endif
 .if MACRO_NOISE
   jsr insnois
 .endif
@@ -3219,6 +3283,18 @@ vol_loop:
 .repeat 8, I
   lda wav_length+I
   tay
+.if WAVE_SYNTH
+  lda insWSDyn, y
+  beq :+
+  lda ws_brr_ptrs+0+I*2
+  sta wave_dir+I*4+0
+  sta wave_dir+I*4+2
+  lda ws_brr_ptrs+1+I*2
+  sta wave_dir+I*4+1
+  sta wave_dir+I*4+3
+  jmp :++
+:
+.endif
   lda insWL, y
   sta temp
   lda insWH, y
@@ -3235,6 +3311,9 @@ vol_loop:
   lda (<temp), y
   sta wave_dir+I*4+1
   sta wave_dir+I*4+3
+.if WAVE_SYNTH
+:
+.endif
 .endrepeat
 
   lda koff_mirror
@@ -3456,6 +3535,1302 @@ arp2:
 
 arp_mod:
 .byte 0,1,2,0
+.endif
+
+.if WAVE_SYNTH
+; ---------------------------------------------------------------------------
+; Runtime wavetable synthesizer (Furnace DivWaveSynth semantics).
+; ---------------------------------------------------------------------------
+
+; Load the selected wave1 raw-scaled table into ws_ptr1,x.
+ws_load_wave1:
+  lda duty, x
+  asl a
+  sta temp+2
+  lda ins, x
+  tay
+  lda insWRL, y
+  sta temp
+  lda insWRH, y
+  sta temp+1
+  ldy temp+2
+  lda (<temp), y
+  sta ws_ptr1_lo, x
+  iny
+  lda (<temp), y
+  sta ws_ptr1_hi, x
+  rts
+
+; Load the instrument's fixed wave2 table into ws_ptr2,x.
+.if WS_USE_WAVE2
+ws_load_wave2:
+  lda ins, x
+  tay
+  lda insWSWave2, y
+  asl a
+  sta temp+2
+  lda insWRL, y
+  sta temp
+  lda insWRH, y
+  sta temp+1
+  ldy temp+2
+  lda (<temp), y
+  sta ws_ptr2_lo, x
+  iny
+  lda (<temp), y
+  sta ws_ptr2_hi, x
+  rts
+.endif
+
+; Copy the raw wave1 table into this channel's output array.
+ws_copy_wave1_out:
+  lda ws_ptr1_lo, x
+  sta ws_p1
+  lda ws_ptr1_hi, x
+  sta ws_p1+1
+  lda ws_outptr_lo, x
+  sta ws_outp
+  lda ws_outptr_hi, x
+  sta ws_outp+1
+  lda ws_wl16, x
+  sta ws_cnt
+  lda #0
+  sta ws_oidx
+ws_copy_block:
+  .repeat 16, J
+    ldy ws_oidx
+    lda (<ws_p1), y
+    sta (<ws_outp), y
+    inc ws_oidx
+  .endrepeat
+  dec ws_cnt
+  beq ws_copy_block_done
+  jmp ws_copy_block
+ws_copy_block_done:
+  rts
+
+; Convert output array to a looping BRR buffer for this channel.
+ws_write_brr_ch:
+  lda ws_brrptr_lo, x
+  sta ws_bp
+  lda ws_brrptr_hi, x
+  sta ws_bp+1
+  lda ws_outptr_lo, x
+  sta ws_outp
+  lda ws_outptr_hi, x
+  sta ws_outp+1
+  lda ws_wl16, x
+  sta ws_cnt
+  lda #0
+  sta ws_bidx
+  sta ws_oidx
+ws_brr_block:
+  lda ws_cnt
+  cmp #1
+  beq ws_brr_last_block
+  ldy ws_bidx
+  lda #$b0
+  sta (<ws_bp), y
+ws_brr_last_block:
+  inc ws_bidx
+  .repeat 8, J
+    ldy ws_oidx
+    lda (<ws_outp), y
+    sec
+    sbc #8
+    and #15
+    asl a
+    asl a
+    asl a
+    asl a
+    sta ws_tmp
+    inc ws_oidx
+    ldy ws_oidx
+    lda (<ws_outp), y
+    sec
+    sbc #8
+    and #15
+    ora ws_tmp
+    ldy ws_bidx
+    sta (<ws_bp), y
+    inc ws_bidx
+    inc ws_oidx
+  .endrepeat
+  dec ws_cnt
+  beq ws_brr_block_done
+  jmp ws_brr_block
+ws_brr_block_done:
+  lda ws_bidx
+  sec
+  sbc #9
+  tay
+  lda #$b3
+  sta (<ws_bp), y
+  rts
+
+; Initialize or preserve synth state for a new note. x=channel, y=instrument.
+ws_note_on:
+  lda insWSGlobal, y
+  beq ws_note_reset
+  lda ws_ins, x
+  cmp ins, x
+  bne ws_note_reset
+  rts
+ws_note_reset:
+  lda #0
+  sta ws_pos, x
+.if WS_USE_STAGE
+  sta ws_stage_lo, x
+  sta ws_stage_hi, x
+.endif
+.if WS_USE_DIR
+  sta ws_dir, x
+.endif
+  sta ws_div, x
+  lda ins, x
+  sta ws_ins, x
+  tay
+  lda insWLen, y
+  inc a
+  sta ws_wl16, x
+  asl a
+  asl a
+  asl a
+  asl a
+  sta ws_wrap, x
+  txa
+  asl a
+  tay
+  lda ws_brr_ptrs+0, y
+  sta ws_brrptr_lo, x
+  lda ws_brr_ptrs+1, y
+  sta ws_brrptr_hi, x
+  lda ws_out_ptrs+0, y
+  sta ws_outptr_lo, x
+  lda ws_out_ptrs+1, y
+  sta ws_outptr_hi, x
+  lda duty, x
+  sta ws_duty_prev, x
+  ldx ch
+  jsr ws_load_wave1
+.if WS_USE_WAVE2
+  jsr ws_load_wave2
+.endif
+  jsr ws_copy_wave1_out
+  lda #1
+  sta ws_dirty, x
+  jsr ws_write_brr_ch
+  lda #0
+  sta ws_dirty, x
+  rts
+
+; One tick of the synth, per active dynamic channel.
+ws_synth_tick:
+  lda #chnum-1
+  sta ch
+ws_tick_loop:
+  ldx ch
+  lda isoff, x
+  beq :+
+  jmp ws_tick_next
+:
+  lda ins, x
+  tay
+  lda insWSDyn, y
+  bne :+
+  jmp ws_tick_next
+:
+  lda duty, x
+  cmp ws_duty_prev, x
+  bne :+
+  jmp ws_tick_noduty
+:
+  sta ws_duty_prev, x
+  jsr ws_load_wave1
+  lda ins, x
+  tay
+  lda insWSEffect, y
+  cmp #5
+  bcs ws_tick_nocopy
+  jsr ws_copy_wave1_out
+ws_tick_nocopy:
+  lda #1
+  sta ws_dirty, x
+ws_tick_noduty:
+  lda ws_div, x
+  beq ws_tick_update
+  dec a
+  sta ws_div, x
+  beq ws_tick_update
+  jmp ws_tick_next
+ws_tick_update:
+  jsr ws_effect_update
+  ldx ch
+  lda #1
+  sta ws_dirty, x
+  lda ins, x
+  tay
+  lda insWSRate, y
+  sta ws_div, x
+ws_tick_next:
+  ldx ch
+  lda ws_dirty, x
+  bne :+
+  jmp ws_tick_nodirty
+:
+  jsr ws_write_brr_ch
+  ldx ch
+  lda #0
+  sta ws_dirty, x
+ws_tick_nodirty:
+  dec ch
+  bpl ws_tick_loop
+  rts
+
+; Advance pos and report wrap in carry.
+ws_advance_pos:
+  inc ws_oidx
+  lda ws_wrap, x
+  beq ws_advance_full
+  cmp ws_oidx
+  beq ws_advance_wrap
+  clc
+  rts
+ws_advance_full:
+  lda ws_oidx
+  bne ws_advance_nowrap
+ws_advance_wrap:
+  lda #0
+  sta ws_oidx
+.if WS_USE_MOD2
+  lda #1
+  sta ws_wrapflag
+.endif
+  sec
+  rts
+ws_advance_nowrap:
+  clc
+  rts
+
+; A = temp/temp+1 modulo width (ws_wrap,x). Width 256 is stored as 0.
+.if WS_USE_MOD_WIDTH
+ws_mod_width:
+  lda ws_wrap, x
+  beq ws_mod_256
+  sta T1
+  phx
+  lda temp
+  ldy temp+1
+  ldx T1
+  div ya, x
+  tya
+  plx
+  sta temp
+  lda #0
+  sta temp+1
+  rts
+ws_mod_256:
+  lda temp
+  rts
+.endif
+
+; Set up and run the selected effect for this update.
+ws_effect_update:
+  lda ws_ptr1_lo, x
+  sta ws_p1
+  lda ws_ptr1_hi, x
+  sta ws_p1+1
+.if WS_USE_WAVE2
+  lda ws_ptr2_lo, x
+  sta ws_p2
+  lda ws_ptr2_hi, x
+  sta ws_p2+1
+.endif
+  lda ws_outptr_lo, x
+  sta ws_outp
+  lda ws_outptr_hi, x
+  sta ws_outp+1
+  lda ins, x
+  tay
+  lda insWSSpeed, y
+  inc a
+  sta ws_cnt
+  lda ws_pos, x
+  sta ws_oidx
+.if WS_USE_MOD2
+  lda #0
+  sta ws_wrapflag
+.endif
+  lda insWSEffect, y
+.if WS_EFFECT_INVERT
+  cmp #1
+  bne :+
+  jmp ws_eff_invert
+:
+.endif
+.if WS_EFFECT_ADD
+  cmp #2
+  bne :+
+  jmp ws_eff_add
+:
+.endif
+.if WS_EFFECT_SUBTRACT
+  cmp #3
+  bne :+
+  jmp ws_eff_sub
+:
+.endif
+.if WS_EFFECT_AVERAGE
+  cmp #4
+  bne :+
+  jmp ws_eff_average
+:
+.endif
+.if WS_EFFECT_PHASE
+  cmp #5
+  bne :+
+  jmp ws_eff_phase
+:
+.endif
+.if WS_EFFECT_CHORUS
+  cmp #6
+  bne :+
+  jmp ws_eff_chorus
+:
+.endif
+.if WS_EFFECT_WIPE
+  cmp #129
+  bne :+
+  jmp ws_eff_wipe
+:
+.endif
+.if WS_EFFECT_FADE
+  cmp #130
+  bne :+
+  jmp ws_eff_fade
+:
+.endif
+.if WS_EFFECT_PING
+  cmp #131
+  bne :+
+  jmp ws_eff_pingpong
+:
+.endif
+.if WS_EFFECT_OVERLAY
+  cmp #132
+  bne :+
+  jmp ws_eff_overlay
+:
+.endif
+.if WS_EFFECT_NEG_OVERLAY
+  cmp #133
+  bne :+
+  jmp ws_eff_negoverlay
+:
+.endif
+.if WS_EFFECT_SLIDE
+  cmp #134
+  bne :+
+  jmp ws_eff_slide
+:
+.endif
+.if WS_EFFECT_MIX
+  cmp #135
+  bne :+
+  jmp ws_eff_mix
+:
+.endif
+.if WS_EFFECT_PHASEMOD
+  cmp #136
+  bne :+
+  jmp ws_eff_phasemod
+:
+.endif
+  jmp ws_effect_done
+
+ws_effect_done:
+  lda ws_oidx
+  sta ws_pos, x
+  rts
+
+.if WS_EFFECT_INVERT
+ws_eff_invert:
+ws_eff_invert_loop:
+  ldy ws_oidx
+  lda (<ws_outp), y
+  eor #$0f
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  dec ws_cnt
+  beq ws_eff_invert_loop_done
+  jmp ws_eff_invert_loop
+ws_eff_invert_loop_done:
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_ADD
+ws_eff_add:
+  lda ins, x
+  tay
+  lda insWSP1, y
+  cmp #16
+  bcc :+
+  lda #15
+:
+  sta temp+4
+ws_eff_add_loop:
+  ldy ws_oidx
+  lda (<ws_outp), y
+  clc
+  adc temp+4
+  cmp #16
+  bcc :+
+  sec
+  sbc #15
+:
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  dec ws_cnt
+  beq ws_eff_add_loop_done
+  jmp ws_eff_add_loop
+ws_eff_add_loop_done:
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_SUBTRACT
+ws_eff_sub:
+  lda ins, x
+  tay
+  lda insWSP1, y
+  cmp #16
+  bcc :+
+  lda #15
+:
+  sta temp+4
+ws_eff_sub_loop:
+  ldy ws_oidx
+  lda (<ws_outp), y
+  sec
+  sbc temp+4
+  bcs :+
+  clc
+  adc #15
+:
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  dec ws_cnt
+  beq ws_eff_sub_loop_done
+  jmp ws_eff_sub_loop
+ws_eff_sub_loop_done:
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_AVERAGE
+ws_eff_average:
+  lda ins, x
+  tay
+  lda insWSP1, y
+  sta ws_tmp
+ws_eff_average_loop:
+  ldy ws_oidx
+  lda (<ws_outp), y
+  sta temp
+  lda ws_oidx
+  inc a
+  sta temp+1
+  lda ws_wrap, x
+  beq ws_eff_average_have_next
+  cmp temp+1
+  bne ws_eff_average_have_next
+  lda #0
+  sta temp+1
+ws_eff_average_have_next:
+  ldy temp+1
+  lda (<ws_outp), y
+  sec
+  sbc temp
+  sta temp+2
+  bmi ws_eff_average_neg
+  lda temp+2
+  tay
+  lda ws_tmp
+  mul ya
+  cmp #128
+  bcc :+
+  iny
+:
+  tya
+  clc
+  adc temp
+  jmp ws_eff_average_store
+ws_eff_average_neg:
+  lda temp+2
+  eor #$ff
+  inc a
+  tay
+  lda ws_tmp
+  mul ya
+  cmp #129
+  bcc :+
+  iny
+:
+  tya
+  sta temp+3
+  lda temp
+  sec
+  sbc temp+3
+  bcs ws_eff_average_store
+  lda #0
+ws_eff_average_store:
+  cmp #16
+  bcc :+
+  lda #15
+:
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  dec ws_cnt
+  beq ws_eff_average_loop_done
+  jmp ws_eff_average_loop
+ws_eff_average_loop_done:
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_PHASE
+ws_eff_phase:
+  lda ws_stage_lo, x
+  sta ws_stage_tmp
+  lda ws_stage_hi, x
+  sta ws_stage_tmp+1
+ws_eff_phase_loop:
+  lda ws_stage_tmp
+  clc
+  adc ws_oidx
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  jsr ws_mod_width
+  sta temp+2
+  ldy temp+2
+  lda (<ws_p1), y
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  bcc ws_eff_phase_nowrap
+  lda ws_stage_tmp
+  clc
+  adc #1
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  jsr ws_mod_width
+  sta ws_stage_tmp
+  lda #0
+  sta ws_stage_tmp+1
+ws_eff_phase_nowrap:
+  dec ws_cnt
+  beq ws_eff_phase_loop_done
+  jmp ws_eff_phase_loop
+ws_eff_phase_loop_done:
+  lda ws_stage_tmp
+  sta ws_stage_lo, x
+  lda ws_stage_tmp+1
+  sta ws_stage_hi, x
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_CHORUS
+ws_eff_chorus:
+  lda ws_stage_lo, x
+  sta ws_stage_tmp
+  lda ws_stage_hi, x
+  sta ws_stage_tmp+1
+  lda ins, x
+  tay
+  lda insWSP1, y
+  sta ws_tmp
+ws_eff_chorus_loop:
+  lda ws_stage_tmp
+  clc
+  adc ws_oidx
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  jsr ws_mod_width
+  sta temp+2
+  ldy ws_oidx
+  lda (<ws_p1), y
+  sta temp+3
+  ldy temp+2
+  lda (<ws_p1), y
+  clc
+  adc temp+3
+  lsr a
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  bcc ws_eff_chorus_nowrap
+  lda ws_stage_tmp
+  clc
+  adc ws_tmp
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  jsr ws_mod_width
+  sta ws_stage_tmp
+  lda #0
+  sta ws_stage_tmp+1
+ws_eff_chorus_nowrap:
+  dec ws_cnt
+  beq ws_eff_chorus_loop_done
+  jmp ws_eff_chorus_loop
+ws_eff_chorus_loop_done:
+  lda ws_stage_tmp
+  sta ws_stage_lo, x
+  lda ws_stage_tmp+1
+  sta ws_stage_hi, x
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_FADE
+ws_eff_fade:
+  lda ins, x
+  tay
+  lda insWSP1, y
+  sta ws_tmp
+  lda ws_stage_lo, x
+  sta ws_stage_tmp
+  lda ws_stage_hi, x
+  sta ws_stage_tmp+1
+ws_eff_fade_loop:
+  ldy ws_oidx
+  lda (<ws_p1), y
+  sta temp+4
+  lda (<ws_p2), y
+  sec
+  sbc temp+4
+  sta temp+3
+  bmi ws_eff_fade_neg
+  lda #0
+  sta temp+2
+  lda temp+3
+  jmp ws_eff_fade_mul
+ws_eff_fade_neg:
+  lda #1
+  sta temp+2
+  lda temp+3
+  eor #$ff
+  inc a
+ws_eff_fade_mul:
+  sta temp+3
+  tay
+  lda ws_stage_tmp
+  mul ya
+  sta temp
+  sty temp+1
+  lda ws_stage_tmp+1
+  tay
+  lda temp+3
+  mul ya
+  clc
+  adc temp+1
+  sta temp+1
+  lda temp+2
+  beq ws_eff_fade_shift
+  lda temp
+  clc
+  adc #$ff
+  sta temp
+  lda temp+1
+  adc #1
+  sta temp+1
+ws_eff_fade_shift:
+  .repeat 9
+    lsr temp+1
+    ror temp
+  .endrepeat
+  lda temp+2
+  bne ws_eff_fade_sub
+  lda temp+4
+  clc
+  adc temp
+  jmp ws_eff_fade_clamp
+ws_eff_fade_sub:
+  lda temp+4
+  sec
+  sbc temp
+  bcs ws_eff_fade_clamp
+  lda #0
+ws_eff_fade_clamp:
+  cmp #16
+  bcc :+
+  lda #15
+:
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  bcc ws_eff_fade_nowrap
+  lda ws_stage_tmp
+  clc
+  adc ws_tmp
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  lda temp
+  clc
+  adc #1
+  sta ws_stage_tmp
+  lda temp+1
+  adc #0
+  sta ws_stage_tmp+1
+  lda ws_stage_tmp+1
+  cmp #2
+  bcc ws_eff_fade_nowrap
+  bne ws_eff_fade_clamp512
+  lda ws_stage_tmp
+  beq ws_eff_fade_nowrap
+ws_eff_fade_clamp512:
+  lda #0
+  sta ws_stage_tmp
+  lda #2
+  sta ws_stage_tmp+1
+ws_eff_fade_nowrap:
+  dec ws_cnt
+  beq ws_eff_fade_loop_done
+  jmp ws_eff_fade_loop
+ws_eff_fade_loop_done:
+  lda ws_stage_tmp
+  sta ws_stage_lo, x
+  lda ws_stage_tmp+1
+  sta ws_stage_hi, x
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_PING
+ws_eff_pingpong:
+  lda ws_stage_lo, x
+  sta ws_stage_tmp
+  lda ws_stage_hi, x
+  sta ws_stage_tmp+1
+ws_eff_ping_loop:
+  ldy ws_oidx
+  lda (<ws_p1), y
+  sta temp+4
+  lda (<ws_p2), y
+  sec
+  sbc temp+4
+  sta temp+3
+  bmi ws_eff_ping_neg
+  lda #0
+  sta temp+2
+  lda temp+3
+  jmp ws_eff_ping_mul
+ws_eff_ping_neg:
+  lda #1
+  sta temp+2
+  lda temp+3
+  eor #$ff
+  inc a
+ws_eff_ping_mul:
+  sta temp+3
+  tay
+  lda ws_stage_tmp
+  mul ya
+  sta temp
+  sty temp+1
+  lda ws_stage_tmp+1
+  beq ws_eff_ping_nohigh
+  tay
+  lda temp+3
+  mul ya
+  clc
+  adc temp+1
+  sta temp+1
+ws_eff_ping_nohigh:
+  lda temp+2
+  beq ws_eff_ping_posdelta
+  lda temp
+  beq :+
+  inc temp+1
+:
+  lda temp+4
+  sec
+  sbc temp+1
+  jmp ws_eff_ping_clamp
+ws_eff_ping_posdelta:
+  lda temp+4
+  clc
+  adc temp+1
+ws_eff_ping_clamp:
+  cmp #16
+  bcc :+
+  lda #15
+:
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  bcs ws_eff_ping_do_wrap
+  jmp ws_eff_ping_nowrap
+ws_eff_ping_do_wrap:
+  lda ws_dir, x
+  beq ws_eff_ping_up
+  lda ins, x
+  tay
+  lda insWSP1, y
+  sta temp+3
+  lda ws_stage_tmp
+  sec
+  sbc temp+3
+  sta ws_stage_tmp
+  lda ws_stage_tmp+1
+  sbc #0
+  sta ws_stage_tmp+1
+  lda ws_stage_tmp
+  sec
+  sbc #1
+  sta ws_stage_tmp
+  lda ws_stage_tmp+1
+  sbc #0
+  sta ws_stage_tmp+1
+  bcc ws_eff_ping_zero
+  lda ws_stage_tmp
+  ora ws_stage_tmp+1
+  beq ws_eff_ping_zero
+  jmp ws_eff_ping_nowrap
+ws_eff_ping_zero:
+  lda #0
+  sta ws_stage_tmp
+  sta ws_stage_tmp+1
+  sta ws_dir, x
+  jmp ws_eff_ping_nowrap
+ws_eff_ping_up:
+  lda ins, x
+  tay
+  lda insWSP1, y
+  sta temp+3
+  lda ws_stage_tmp
+  clc
+  adc temp+3
+  sta ws_stage_tmp
+  lda ws_stage_tmp+1
+  adc #0
+  sta ws_stage_tmp+1
+  lda ws_stage_tmp
+  clc
+  adc #1
+  sta ws_stage_tmp
+  lda ws_stage_tmp+1
+  adc #0
+  sta ws_stage_tmp+1
+  lda ws_stage_tmp+1
+  beq ws_eff_ping_nowrap
+  lda #0
+  sta ws_stage_tmp
+  lda #1
+  sta ws_stage_tmp+1
+  sta ws_dir, x
+ws_eff_ping_nowrap:
+  dec ws_cnt
+  beq ws_eff_ping_loop_done
+  jmp ws_eff_ping_loop
+ws_eff_ping_loop_done:
+  lda ws_stage_tmp
+  sta ws_stage_lo, x
+  lda ws_stage_tmp+1
+  sta ws_stage_hi, x
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_WIPE
+ws_eff_wipe:
+ws_eff_wipe_loop:
+  lda ws_stage_lo, x
+  and #1
+  beq ws_eff_wipe_w1
+  ldy ws_oidx
+  lda (<ws_p2), y
+  jmp ws_eff_wipe_store
+ws_eff_wipe_w1:
+  ldy ws_oidx
+  lda (<ws_p1), y
+ws_eff_wipe_store:
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  bcc ws_eff_wipe_nowrap
+  lda ws_stage_lo, x
+  eor #1
+  sta ws_stage_lo, x
+ws_eff_wipe_nowrap:
+  dec ws_cnt
+  beq ws_eff_wipe_loop_done
+  jmp ws_eff_wipe_loop
+ws_eff_wipe_loop_done:
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_MIX
+ws_eff_mix:
+  lda ws_stage_lo, x
+  sta ws_stage_tmp
+  lda ws_stage_hi, x
+  sta ws_stage_tmp+1
+  lda ins, x
+  tay
+  lda insWSP1, y
+  sta ws_tmp
+ws_eff_mix_loop:
+  lda ws_stage_tmp
+  clc
+  adc ws_oidx
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  jsr ws_mod_width
+  sta temp+2
+  ldy ws_oidx
+  lda (<ws_p1), y
+  sta temp+3
+  ldy temp+2
+  lda (<ws_p2), y
+  clc
+  adc temp+3
+  lsr a
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  bcs :+
+  jmp ws_eff_mix_nowrap
+:
+  lda ws_stage_tmp
+  clc
+  adc ws_tmp
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  jsr ws_mod_width
+  sta ws_stage_tmp
+  lda #0
+  sta ws_stage_tmp+1
+ws_eff_mix_nowrap:
+  dec ws_cnt
+  beq ws_eff_mix_loop_done
+  jmp ws_eff_mix_loop
+ws_eff_mix_loop_done:
+  lda ws_stage_tmp
+  sta ws_stage_lo, x
+  lda ws_stage_tmp+1
+  sta ws_stage_hi, x
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_PHASEMOD
+ws_eff_phasemod:
+  lda ins, x
+  tay
+  lda insWSP1, y
+  sta ws_tmp
+  lda insWSP2, y
+  sta ws_tmp+1
+  lda ws_stage_lo, x
+  sta ws_stage_tmp
+  lda ws_stage_hi, x
+  sta ws_stage_tmp+1
+ws_eff_phasemod_loop:
+  lda ws_tmp+1
+  sec
+  sbc ws_stage_tmp
+  sta T1
+  ldy ws_oidx
+  lda (<ws_p2), y
+  tay
+  lda T1
+  mul ya
+  sta T2
+  sty T2+1
+  lda ws_wl16, x
+  tay
+  lda T2
+  mul ya
+  sta PRODUCT
+  sty PRODUCT+1
+  lda ws_wl16, x
+  tay
+  lda T2+1
+  mul ya
+  clc
+  adc PRODUCT+1
+  sta PRODUCT+1
+  .repeat 6
+    lsr PRODUCT+1
+    ror PRODUCT
+  .endrepeat
+  lda PRODUCT
+  sta temp
+  lda PRODUCT+1
+  sta temp+1
+  jsr ws_mod_width
+  sta T1
+  lda T1
+  clc
+  adc ws_oidx
+  sta temp
+  lda #0
+  adc #0
+  sta temp+1
+  jsr ws_mod_width
+  sta T1
+  ldy T1
+  lda (<ws_p1), y
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  bcs :+
+  jmp ws_eff_phasemod_nowrap
+:
+  lda ws_stage_tmp
+  clc
+  adc ws_tmp
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  lda temp+1
+  bne ws_eff_phasemod_clamp
+  lda temp
+  cmp ws_tmp+1
+  bcc ws_eff_phasemod_store
+ws_eff_phasemod_clamp:
+  lda ws_tmp+1
+  sta temp
+  lda #0
+  sta temp+1
+ws_eff_phasemod_store:
+  lda temp
+  sta ws_stage_tmp
+  lda temp+1
+  sta ws_stage_tmp+1
+ws_eff_phasemod_nowrap:
+  dec ws_cnt
+  beq ws_eff_phasemod_loop_done
+  jmp ws_eff_phasemod_loop
+ws_eff_phasemod_loop_done:
+  lda ws_stage_tmp
+  sta ws_stage_lo, x
+  lda ws_stage_tmp+1
+  sta ws_stage_hi, x
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_SLIDE
+ws_eff_slide:
+  lda ws_wl16, x
+  sta ws_tmp
+  lda #0
+  sta ws_tmp+1
+  asl ws_tmp
+  rol ws_tmp+1
+  asl ws_tmp
+  rol ws_tmp+1
+  asl ws_tmp
+  rol ws_tmp+1
+  asl ws_tmp
+  rol ws_tmp+1
+  asl ws_tmp
+  rol ws_tmp+1
+  lda ws_stage_lo, x
+  sta ws_stage_tmp
+  lda ws_stage_hi, x
+  sta ws_stage_tmp+1
+ws_eff_slide_loop:
+  lda ws_stage_tmp
+  clc
+  adc ws_oidx
+  sta temp
+  lda ws_stage_tmp+1
+  adc #0
+  sta temp+1
+  jsr ws_mod_2width
+  lda ws_wl16, x
+  sta T1
+  lda #0
+  sta T2
+  asl T1
+  rol T2
+  asl T1
+  rol T2
+  asl T1
+  rol T2
+  asl T1
+  rol T2
+  lda temp+1
+  cmp T2
+  bcc ws_eff_slide_wave1
+  bne ws_eff_slide_wave2
+  lda temp
+  cmp T1
+  bcc ws_eff_slide_wave1
+ws_eff_slide_wave2:
+  lda temp
+  sec
+  sbc T1
+  sta temp
+  lda temp+1
+  sbc T2
+  sta temp+1
+  ldy temp
+  lda (<ws_p2), y
+  jmp ws_eff_slide_store
+ws_eff_slide_wave1:
+  ldy temp
+  lda (<ws_p1), y
+ws_eff_slide_store:
+  ldy ws_oidx
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  lda ws_wrapflag
+  bne ws_eff_slide_do_stage
+  jmp ws_eff_slide_nowrap
+ws_eff_slide_do_stage:
+  lda #0
+  sta ws_wrapflag
+  lda ws_stage_lo, x
+  clc
+  adc #1
+  sta temp
+  lda ws_stage_hi, x
+  adc #0
+  sta temp+1
+  lda ws_wl16, x
+  sta T1
+  lda #0
+  sta T2
+  asl T1
+  rol T2
+  asl T1
+  rol T2
+  asl T1
+  rol T2
+  asl T1
+  rol T2
+  asl T1
+  rol T2
+  lda temp+1
+  cmp T2
+  bcc ws_eff_slide_store_stage
+  bne ws_eff_slide_zero
+  lda temp
+  cmp T1
+  bcc ws_eff_slide_store_stage
+ws_eff_slide_zero:
+  lda #0
+  sta temp
+  sta temp+1
+ws_eff_slide_store_stage:
+  lda temp
+  sta ws_stage_tmp
+  sta ws_stage_lo, x
+  lda temp+1
+  sta ws_stage_tmp+1
+  sta ws_stage_hi, x
+ws_eff_slide_nowrap:
+  dec ws_cnt
+  beq ws_eff_slide_loop_done
+  jmp ws_eff_slide_loop
+ws_eff_slide_loop_done:
+  lda ws_stage_tmp
+  sta ws_stage_lo, x
+  lda ws_stage_tmp+1
+  sta ws_stage_hi, x
+  jmp ws_effect_done
+
+.endif
+
+.if WS_USE_MOD2
+ws_mod_2width:
+  lda temp+1
+  cmp ws_tmp+1
+  bcc ws_mod_2width_done
+  bne ws_mod_2width_sub
+  lda temp
+  cmp ws_tmp
+  bcc ws_mod_2width_done
+ws_mod_2width_sub:
+  lda temp
+  sec
+  sbc ws_tmp
+  sta temp
+  lda temp+1
+  sbc ws_tmp+1
+  sta temp+1
+  jmp ws_mod_2width
+ws_mod_2width_done:
+  rts
+.endif
+
+.if WS_EFFECT_OVERLAY
+ws_eff_overlay:
+ws_eff_overlay_loop:
+  ldy ws_oidx
+  lda (<ws_p2), y
+  sta ws_tmp
+  lda (<ws_outp), y
+  clc
+  adc ws_tmp
+  cmp #16
+  bcc :+
+  sec
+  sbc #15
+:
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  dec ws_cnt
+  beq ws_eff_overlay_loop_done
+  jmp ws_eff_overlay_loop
+ws_eff_overlay_loop_done:
+  jmp ws_effect_done
+
+.endif
+
+.if WS_EFFECT_NEG_OVERLAY
+ws_eff_negoverlay:
+ws_eff_negoverlay_loop:
+  ldy ws_oidx
+  lda (<ws_p2), y
+  sta ws_tmp
+  lda (<ws_outp), y
+  sec
+  sbc ws_tmp
+  bcs :+
+  clc
+  adc #15
+:
+  sta (<ws_outp), y
+  jsr ws_advance_pos
+  dec ws_cnt
+  beq ws_eff_negoverlay_loop_done
+  jmp ws_eff_negoverlay_loop
+ws_eff_negoverlay_loop_done:
+  jmp ws_effect_done
+.endif
 .endif
 
 clamp_note:

@@ -238,6 +238,11 @@ note_delay_used = 0xED in _used_effects
 _effect_values = {}
 for _cmd, _val in all_effects(module):
     _effect_values.setdefault(_cmd, set()).add(0 if _val == 0xFFFF else _val)
+wave_wave_effect_values = sorted(
+    v for v in _effect_values.get(0x10, set())
+    if 0 <= v < len(module.wavetables)
+) if len(module.wavetables) > 0 else []
+
 pitch_stop_used = any(
     (cmd in (0x01, 0x02, 0x03) and 0 in vals)
     or (cmd in (0xE1, 0xE2) and any((v >> 4) == 0 for v in vals))
@@ -276,6 +281,213 @@ vtempo_effect_used = any(
 )
 virtual_tempo_used = vtempo_effect_used or virtual_tempo_n != virtual_tempo_d
 
+
+# SNES wavetable synthesizer state. Furnace's DivWaveSynth runs the selected
+# effect on a 0..15 waveform, one or more positions per update. This model is
+# shared by the assembly generator and the feature gate so only instruments
+# that actually produce more than one frame get the runtime updater.
+WS_HEIGHT = 15
+
+def wave_effect_value(ws):
+    return int(getattr(ws.effect, "value", ws.effect))
+
+def scaled_wave(index, width):
+    if index < 0 or index >= len(module.wavetables):
+        return [0] * width
+    wt = module.wavetables[index]
+    if not wt.data or wt.meta.width < 1:
+        return [0] * width
+    maxv = wt.meta.height - 1
+    if maxv < 1:
+        return [0] * width
+    return [
+        max(0, min(WS_HEIGHT,
+            (wt.data[min(int(i * wt.meta.width / width), wt.meta.width - 1)]
+             * WS_HEIGHT) // maxv))
+        for i in range(width)
+    ]
+
+def ws_update(out, wave1, wave2, pos, stage, direction, effect, speed,
+              params, width):
+    p1, p2 = params[0], params[1]
+    for _ in range(speed + 1):
+        if effect == 0:
+            pass
+        elif effect == 1:                  # invert
+            out[pos] = WS_HEIGHT - out[pos]
+        elif effect == 2:                  # add
+            out[pos] += min(WS_HEIGHT, p1)
+            if out[pos] >= WS_HEIGHT:
+                out[pos] -= WS_HEIGHT
+        elif effect == 3:                  # subtract
+            out[pos] -= min(WS_HEIGHT, p1)
+            if out[pos] < 0:
+                out[pos] += WS_HEIGHT
+        elif effect == 4:                  # average
+            nxt = 0 if pos + 1 >= width else pos + 1
+            out[pos] = (128 + out[pos] * (256 - p1) + out[nxt] * p1) >> 8
+            out[pos] = max(0, min(WS_HEIGHT, out[pos]))
+        elif effect == 5:                  # phase
+            out[pos] = wave1[(pos + stage) % width]
+        elif effect == 6:                  # chorus
+            out[pos] = (wave1[pos] + wave1[(pos + stage) % width]) >> 1
+        elif effect == 129:                # wipe
+            out[pos] = wave2[pos] if (stage & 1) else wave1[pos]
+            out[pos] = max(0, min(WS_HEIGHT, out[pos]))
+        elif effect == 130:                # fade
+            out[pos] = wave1[pos] + (((wave2[pos] - wave1[pos]) * stage) >> 9)
+        elif effect == 131:                # ping-pong
+            out[pos] = wave1[pos] + (((wave2[pos] - wave1[pos]) * stage) >> 8)
+        elif effect == 132:                # overlay
+            out[pos] += wave2[pos]
+            if out[pos] >= WS_HEIGHT:
+                out[pos] -= WS_HEIGHT
+        elif effect == 133:                # negative overlay
+            out[pos] -= wave2[pos]
+            if out[pos] < 0:
+                out[pos] += WS_HEIGHT
+        elif effect == 134:                # slide
+            newpos = (pos + stage) % (width * 2)
+            out[pos] = wave2[newpos - width] if newpos >= width else wave1[newpos]
+        elif effect == 135:                # mix
+            out[pos] = (wave1[pos] + wave2[(pos + stage) % width]) >> 1
+        elif effect == 136:                # phase mod
+            factor = p2 - stage
+            if factor < 0:
+                factor = 0
+            mod = (wave2[pos] * factor * width) // (64 * (WS_HEIGHT + 1))
+            out[pos] = wave1[(pos + mod) % width]
+        pos += 1
+        if pos >= width:
+            pos = 0
+            if effect == 5:
+                stage = (stage + 1) % width
+            elif effect == 6:
+                stage = (stage + p1) % width
+            elif effect == 129:
+                stage ^= 1
+            elif effect == 130:
+                stage = min(512, stage + 1 + p1)
+            elif effect == 131:
+                if direction:
+                    stage -= 1 + p1
+                    if stage <= 0:
+                        direction = False
+                        stage = 0
+                else:
+                    stage += 1 + p1
+                    if stage >= 256:
+                        direction = True
+                        stage = 256
+            elif effect == 134:
+                stage = (stage + 1) % (width * 2)
+            elif effect == 135:
+                stage = (stage + p1) % width
+            elif effect == 136:
+                stage = min(p2, stage + p1)
+    return out, pos, stage, direction
+
+def wave_synth_is_dynamic(ins):
+    am = next((f for f in ins.features if isinstance(f, InsFeatureAmiga)), None)
+    ws = next((f for f in ins.features if isinstance(f, InsFeatureWaveSynth)), None)
+    if not am or not am.use_wave or not ws or not ws.enabled:
+        return False
+    if len(module.wavetables) < 1:
+        return False
+    effect = wave_effect_value(ws)
+    if effect == 0:
+        return False
+    p1, p2 = ws.params[0], ws.params[1]
+    if effect in (2, 3, 4) and p1 == 0:
+        return False
+    width = max(16, min(256, ((am.wave_len + 1) >> 4) << 4))
+    w1 = scaled_wave(max(0, min(len(module.wavetables) - 1, ws.wave_indices[0])), width)
+    w2 = scaled_wave(max(0, min(len(module.wavetables) - 1, ws.wave_indices[1])), width)
+    out = w1.copy()
+    pos = 0
+    stage = 0
+    direction = False
+    initial = out.copy()
+    # Ignore rate_divider: it only slows the same frame sequence.
+    for _ in range(max(64, width * 4 + 8)):
+        out, pos, stage, direction = ws_update(
+            out, w1, w2, pos, stage, direction, effect, ws.speed,
+            ws.params, width
+        )
+        if out != initial:
+            return True
+    return False
+
+wave_synth_used = any(wave_synth_is_dynamic(ins) for ins in module.instruments)
+ws_effects_used = set()
+for ins in module.instruments:
+    if not wave_synth_is_dynamic(ins):
+        continue
+    ws = next((f for f in ins.features if isinstance(f, InsFeatureWaveSynth)), None)
+    if ws is not None:
+        ws_effects_used.add(wave_effect_value(ws))
+WS_WAVE2_EFFECTS = {129, 130, 131, 132, 133, 134, 135, 136}
+WS_STAGE_EFFECTS = {5, 6, 129, 130, 131, 134, 135, 136}
+WS_MOD_WIDTH_EFFECTS = {5, 6, 135, 136}
+ws_use_wave2 = bool(ws_effects_used & WS_WAVE2_EFFECTS)
+ws_use_stage = bool(ws_effects_used & WS_STAGE_EFFECTS)
+ws_use_mod_width = bool(ws_effects_used & WS_MOD_WIDTH_EFFECTS)
+ws_use_mod2 = 134 in ws_effects_used
+ws_use_dir = 131 in ws_effects_used
+ws_max_width = 0
+ws_ins_width = {}
+for ins_index, ins in enumerate(module.instruments):
+    am = next((f for f in ins.features if isinstance(f, InsFeatureAmiga)), None)
+    if am and am.use_wave and wave_synth_is_dynamic(ins):
+        wl = max(16, min(256, ((am.wave_len + 1) >> 4) << 4))
+        ws_max_width = max(ws_max_width, wl)
+        ws_ins_width[ins_index] = wl
+if ws_max_width == 0:
+    ws_max_width = 16
+
+# Allocate per-channel output/BRR buffers from the largest dynamic
+# instrument that can actually reach that channel. The driver accesses both
+# through pointer tables, so channels do not need a shared stride.
+ws_channel_widths = [16] * chnum
+ws_channel_insts = [set() for _ in range(chnum)]
+_ch_cur_ins = [0] * chnum
+for _pat in module.patterns:
+    if _pat.subsong != subsong or _pat.channel >= chnum:
+        continue
+    _ch = _pat.channel
+    for _row in _pat.data:
+        _ins_changed = False
+        if _row.instrument != 0xFFFF:
+            _ch_cur_ins[_ch] = _row.instrument
+            _ins_changed = True
+        for _cmd, _val in _row.effects:
+            if _cmd == 0xFB and _val not in (0xFFFF,):
+                _ch_cur_ins[_ch] = _val
+                _ins_changed = True
+        if _ins_changed or str(_row.note) != "__":
+            ws_channel_insts[_ch].add(_ch_cur_ins[_ch])
+for _ch in range(chnum):
+    _has_dynamic = False
+    for _ins_index in ws_channel_insts[_ch]:
+        if _ins_index in ws_ins_width:
+            _has_dynamic = True
+            ws_channel_widths[_ch] = max(
+                ws_channel_widths[_ch], ws_ins_width[_ins_index]
+            )
+    if not _has_dynamic:
+        ws_channel_widths[_ch] = 0
+ws_brr_offsets = []
+ws_out_offsets = []
+_brr_pos = 0
+_out_pos = 0
+for _w in ws_channel_widths:
+    ws_brr_offsets.append(_brr_pos)
+    ws_out_offsets.append(_out_pos)
+    _brr_pos += 9 * (_w // 16)
+    _out_pos += _w
+ws_buf_total = _brr_pos if wave_synth_used else 0
+ws_out_total = _out_pos if wave_synth_used else 0
+
 # A speed pattern is a groove: Furnace cycles through all of its values, so
 # the driver carries the whole pattern rather than assuming two speeds.
 raw_speeds = module.subsongs[subsong].speed_pattern
@@ -313,6 +525,22 @@ with open("src/features.inc", "w") as feature_file:
     feature_file.write(".define MACRO_SPEED %d\n" % (1 if macro_speed_used else 0))
     feature_file.write(".define PITCH_CLAMP %d\n" % (1 if pitch_clamp_used else 0))
     feature_file.write(".define WAVE_DEFAULT %d\n" % (1 if wave_default_used else 0))
+    feature_file.write(".define WAVE_SYNTH %d\n" % (1 if wave_synth_used else 0))
+    feature_file.write(".define WS_MAX_WIDTH %d\n" % ws_max_width)
+    for _eff, _name in (
+        (1, "INVERT"), (2, "ADD"), (3, "SUBTRACT"), (4, "AVERAGE"),
+        (5, "PHASE"), (6, "CHORUS"), (129, "WIPE"), (130, "FADE"),
+        (131, "PING"), (132, "OVERLAY"), (133, "NEG_OVERLAY"),
+        (134, "SLIDE"), (135, "MIX"), (136, "PHASEMOD"),
+    ):
+        feature_file.write(".define WS_EFFECT_%s %d\n" % (_name, 1 if _eff in ws_effects_used else 0))
+    feature_file.write(".define WS_USE_WAVE2 %d\n" % (1 if ws_use_wave2 else 0))
+    feature_file.write(".define WS_USE_STAGE %d\n" % (1 if ws_use_stage else 0))
+    feature_file.write(".define WS_USE_MOD_WIDTH %d\n" % (1 if ws_use_mod_width else 0))
+    feature_file.write(".define WS_USE_MOD2 %d\n" % (1 if ws_use_mod2 else 0))
+    feature_file.write(".define WS_USE_DIR %d\n" % (1 if ws_use_dir else 0))
+    feature_file.write(".define WS_BUF_TOTAL %d\n" % ws_buf_total)
+    feature_file.write(".define WS_OUT_TOTAL %d\n" % ws_out_total)
     feature_file.write(".define LEGATO_EFFECT %d\n" % (1 if legato_used else 0))
     feature_file.write(".define PORTA_NOTE %d\n" % (1 if porta_note_used else 0))
     feature_file.write(".define NOTE_BASE %d\n" % NOTE_BASE)
@@ -434,7 +662,7 @@ def compress_loops(data, starts):
         if i in bset:
             for j in bounds[bindex[i] + 1:]:
                 length = j - i
-                if length < 6:
+                if length < 1:
                     continue
                 if i + length > n:
                     break
@@ -486,13 +714,13 @@ def patch_ed_skips(data, starts, origins, ed_rows):
         data[index + 2] = skip & 0xFF
         data[index + 3] = (skip >> 8) & 0xFF
 
-def conv_pattern(pattern):
+def conv_pattern(pattern, start_ins=-1):
     out = [0]
     ed_rows = []
     oldtemp = [0,0]
     r = 0
     bitind = 0
-    oldins = -1
+    oldins = start_ins
     for row in pattern.data:
         temp = []
         ed_temp_indices = []
@@ -750,7 +978,7 @@ def conv_pattern(pattern):
                 out = out[1:]
                 ed_rows = [(ed - 1, dur - 1) for ed, dur in ed_rows]
             out.extend([0xFF, has0Dxx])
-            return out, ed_rows
+            return out, ed_rows, oldins
         out[-1] += 1
         duration_index = len(out) - 1
         for bound in ed_temp_indices:
@@ -760,7 +988,7 @@ def conv_pattern(pattern):
     if out[0] == 0:
         out = out[1:]
         ed_rows = [(ed - 1, dur - 1) for ed, dur in ed_rows]
-    return out, ed_rows
+    return out, ed_rows, oldins
 
 f = open("src/song.s","w")
 
@@ -994,8 +1222,19 @@ adsrModes = []
 wav_lens = []
 default_waves = []
 pre_waves = {}
+pre_raw = {}
 env_dups = {}
 has_noise = []
+ws_dyn_flags = []
+ws_effects = []
+ws_rates = []
+ws_speeds = []
+ws_p1 = []
+ws_p2 = []
+ws_p3 = []
+ws_p4 = []
+ws_globals = []
+ws_wave2s = []
 for i in range(len(module.instruments)):
     features = module.instruments[i].features
     spd_v = spd_a = spd_d = spd_s = spd_g = 1
@@ -1009,6 +1248,11 @@ for i in range(len(module.instruments)):
 
     use_wave = False
     default_wave = 0
+    ws_dyn = 0
+    ws_effect = ws_rate = ws_speed = 0
+    ws_pars = [0, 0, 0, 0]
+    ws_global = 0
+    ws_wave2 = 0
     f.write("ins"+str(i)+"W:\n")
     for j in a:
         if j.use_wave and len(module.wavetables) > 0:
@@ -1021,13 +1265,23 @@ for i in range(len(module.instruments)):
                     macros = feature
 
             # Use only the wavetables the instrument actually selects.
-            # Furnace's synthesizer animation is not emulated; the selected
-            # source waveform is emitted as a looping BRR wavetable.
+            # A static synth is still emitted as a looping BRR wavetable; if
+            # the synth animates, the runtime driver owns a BRR buffer and
+            # these tables become the source data for that buffer.
+            ws_dyn = 1 if wave_synth_is_dynamic(module.instruments[i]) else 0
             used_waves = []
             if synth is not None and synth.enabled:
                 w = synth.wave_indices[0]
                 if 0 <= w < len(module.wavetables):
                     used_waves.append(w)
+                if wave_effect_value(synth) in WS_WAVE2_EFFECTS:
+                    w = synth.wave_indices[1]
+                    if 0 <= w < len(module.wavetables) and w not in used_waves:
+                        used_waves.append(w)
+            if ws_dyn:
+                for w in wave_wave_effect_values:
+                    if w not in used_waves:
+                        used_waves.append(w)
             if macros is not None:
                 for macro in macros.macros:
                     if macro.kind != MacroCode.WAVE:
@@ -1046,40 +1300,88 @@ for i in range(len(module.instruments)):
             wl = max(16, min(256, ((j.wave_len+1)>>4)<<4))
             wav_lens.append(wl)
 
+            if ws_dyn:
+                ws_effect = wave_effect_value(synth)
+                ws_rate = synth.rate_divider & 0xFF
+                ws_speed = synth.speed & 0xFF
+                ws_pars = [int(x) & 0xFF for x in synth.params[:4]]
+                ws_global = 1 if synth.global_effect else 0
+                w2 = synth.wave_indices[1]
+                ws_wave2 = w2 if 0 <= w2 < len(module.wavetables) else 0
+
+                # Furnace scales each source wavetable to the instrument's
+                # synth width and 0..15 height. Emit every module wavetable
+                # because WAVE macros and 10xx can select any index.
             # The pointer array is indexed by the raw wave macro value, so
             # keep one entry per module wavetable. Unused entries point at
             # the first selected wave.
             f.write(".addr ")
             for m in range(len(module.wavetables)):
-                f.write("ins"+str(i)+"W"+str(m if m in used_waves else used_waves[0]))
+                if ws_dyn:
+                    f.write("ws_dummy_brr")
+                else:
+                    f.write("ins"+str(i)+"W"+str(m if m in used_waves else used_waves[0]))
                 if m == (len(module.wavetables)-1):
                     f.write("\n")
                 else:
                     f.write(", ")
 
-            l = []
-            for k in range(wl):
-                fp = (k/(wl-1))*127
-                l.append(math.floor(fp))
-            for m in used_waves:
-                o = []
-                for p in range(len(l)>>4):
-                    o.append(0xb0)
-                    for q in range(8):
-                        o.append((all_wavs[m][l[p*16+q*2]]<<4)|all_wavs[m][l[p*16+q*2+1]])
-                o[-9] = 0xb3
-                o = str(o)[1:-1]
-                if o in pre_waves:
-                    f.write("ins"+str(i)+"W"+str(m)+" = "+pre_waves[o]+"\n")
-                else:
-                    f.write("ins"+str(i)+"W"+str(m)+":\n.byte "+o+"\n")
-                    pre_waves[o] = "ins"+str(i)+"W"+str(m)
+            if not ws_dyn:
+                l = []
+                for k in range(wl):
+                    fp = (k/(wl-1))*127
+                    l.append(math.floor(fp))
+                for m in used_waves:
+                    o = []
+                    for p in range(len(l)>>4):
+                        o.append(0xb0)
+                        for q in range(8):
+                            o.append((all_wavs[m][l[p*16+q*2]]<<4)|all_wavs[m][l[p*16+q*2+1]])
+                    o[-9] = 0xb3
+                    o = str(o)[1:-1]
+                    if o in pre_waves:
+                        f.write("ins"+str(i)+"W"+str(m)+" = "+pre_waves[o]+"\n")
+                    else:
+                        f.write("ins"+str(i)+"W"+str(m)+":\n.byte "+o+"\n")
+                        pre_waves[o] = "ins"+str(i)+"W"+str(m)
+            if ws_dyn:
+                raw_labels = {}
+                for m in used_waves:
+                    key = (m, wl)
+                    if key not in pre_raw:
+                        raw = scaled_wave(m, wl)
+                        label = "ins"+str(i)+"R"+str(m)
+                        f.write(label+":\n.byte " + ", ".join(str(v) for v in raw) + "\n")
+                        pre_raw[key] = label
+                    raw_labels[m] = pre_raw[key]
+                default_raw = raw_labels[used_waves[0]]
+                f.write("ins"+str(i)+"WaveRaw:\n")
+                f.write(".addr " + ", ".join(raw_labels.get(m, default_raw) for m in range(len(module.wavetables))) + "\n")
             use_wave = 1
         break
 
     if not use_wave:
         wav_lens.append(16)
+    if wave_synth_used and not ws_dyn:
+        f.write("ins"+str(i)+"WaveRaw:\n")
+        f.write(".addr ")
+        for m in range(len(module.wavetables)):
+            f.write("ws_zero_raw")
+            if m == (len(module.wavetables)-1):
+                f.write("\n")
+            else:
+                f.write(", ")
     default_waves.append(default_wave)
+    ws_dyn_flags.append(ws_dyn)
+    ws_effects.append(ws_effect)
+    ws_rates.append(ws_rate)
+    ws_speeds.append(ws_speed)
+    ws_p1.append(ws_pars[0])
+    ws_p2.append(ws_pars[1])
+    ws_p3.append(ws_pars[2])
+    ws_p4.append(ws_pars[3])
+    ws_globals.append(ws_global)
+    ws_wave2s.append(ws_wave2)
 
     a = filter(
         lambda x: (
@@ -1618,8 +1920,7 @@ for i in range(chnum):
     )
     for p in avail_patterns:
         patnum = p.index
-        #print(patnum,i)
-        pat_raw, ed_rows = conv_pattern(p)
+        pat_raw, ed_rows, _ = conv_pattern(p)
         pat_data, pat_starts, pat_origins = comp(pat_raw)
         if ed_rows:
             patch_ed_skips(pat_data, pat_starts, pat_origins, ed_rows)
@@ -1657,7 +1958,10 @@ cnote = 440 * (2**(float(12*4-69-0.5)/12.0))
 anote = 16
 print(cnote,anote)
 f.write("insPCMRL:\n")
-f.write(".lobytes ")
+if not module.samples:
+    f.write(".byte 0\n")
+else:
+    f.write(".lobytes ")
 for i in range(len(module.samples)):
     sr = module.samples[i].meta.sample_rate
     print(i,sr)
@@ -1669,7 +1973,10 @@ for i in range(len(module.samples)):
         f.write(", ")
 
 f.write("insPCMRH:\n")
-f.write(".hibytes ")
+if not module.samples:
+    f.write(".byte 0\n")
+else:
+    f.write(".hibytes ")
 for i in range(len(module.samples)):
     sr = module.samples[i].meta.sample_rate
     sr = int((sr/cnote)*anote)
@@ -1720,6 +2027,31 @@ for i in range(len(wav_lens)):
         f.write("\n")
     else:
         f.write(", ")
+
+f.write(".if WAVE_SYNTH\n")
+f.write("insWSDyn:\n.byte " + ", ".join(str(v) for v in ws_dyn_flags) + "\n")
+f.write("insWSEffect:\n.byte " + ", ".join(str(v) for v in ws_effects) + "\n")
+f.write("insWSRate:\n.byte " + ", ".join(str(v) for v in ws_rates) + "\n")
+f.write("insWSSpeed:\n.byte " + ", ".join(str(v) for v in ws_speeds) + "\n")
+f.write("insWSP1:\n.byte " + ", ".join(str(v) for v in ws_p1) + "\n")
+f.write("insWSP2:\n.byte " + ", ".join(str(v) for v in ws_p2) + "\n")
+f.write("insWSP3:\n.byte " + ", ".join(str(v) for v in ws_p3) + "\n")
+f.write("insWSP4:\n.byte " + ", ".join(str(v) for v in ws_p4) + "\n")
+f.write("insWSGlobal:\n.byte " + ", ".join(str(v) for v in ws_globals) + "\n")
+f.write("insWSWave2:\n.byte " + ", ".join(str(v) for v in ws_wave2s) + "\n")
+f.write("insWRL:\n.lobytes " + ", ".join("ins"+str(i)+"WaveRaw" for i in range(len(module.instruments))) + "\n")
+f.write("insWRH:\n.hibytes " + ", ".join("ins"+str(i)+"WaveRaw" for i in range(len(module.instruments))) + "\n")
+f.write(".endif\n")
+
+if wave_synth_used:
+    f.write("ws_brr_ptrs:\n.addr ")
+    for _ch, _off in enumerate(ws_brr_offsets):
+        f.write("ws_buf+" + str(_off))
+        f.write("\n" if _ch == chnum - 1 else ", ")
+    f.write("ws_out_ptrs:\n.addr ")
+    for _ch, _off in enumerate(ws_out_offsets):
+        f.write("ws_out+" + str(_off))
+        f.write("\n" if _ch == chnum - 1 else ", ")
 
 f.write(".if MACRO_NOISE\n")
 f.write("insNhas:\n")
