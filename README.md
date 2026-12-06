@@ -61,6 +61,7 @@ By default, the output is written next to the input with the same name and a `.s
   * `convert.sh song.fur -o build/song.spc`
   * `convert.sh song.fur --title "Song Title" --album "Album" --artist "Artist" --time 2:38`
   * `--time` accepts seconds (`158`) or `MM:SS` (`2:38`). Default time derived from `.fur`: one loop if the song loops, otherwise the end of the stopping pattern.
+  * Use `--no-echo` to force-disable the echo buffer, or `--no-wavesynth` to keep only each wave-synth instrument's first static frame.
 
 An entire directory can be converted at once:
   * `convert.sh songs/ -o build` (add `--recursive` to include subdirectories)

@@ -529,9 +529,15 @@ def _convert_one(
     album: str,
     artist: str,
     playback_time: str,
+    no_echo: bool = False,
+    no_wavesynth: bool = False,
 ) -> None:
     environment = os.environ.copy()
     environment["FURSPC_LOWLEVEL"] = "1"
+    if no_echo:
+        environment["FURSPC_NO_ECHO"] = "1"
+    if no_wavesynth:
+        environment["FURSPC_NO_WAVESYNTH"] = "1"
     _run([
         sys.executable,
         str(LOW_LEVEL),
@@ -568,6 +574,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="recurse into subdirectories when an input is a directory",
     )
+    parser.add_argument(
+        "--no-echo", "--disable-echo",
+        dest="no_echo", action="store_true",
+        help="force-disable the SPC echo buffer, freeing its RAM for samples/data",
+    )
+    parser.add_argument(
+        "--no-wavesynth", "--no-wave-synth", "--disable-wavesynth",
+        dest="no_wavesynth", action="store_true",
+        help="force-disable runtime wave-synth animation; instruments keep their first static frame",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -597,7 +613,10 @@ def main(argv: list[str] | None = None) -> int:
             artist = args.artist if args.artist is not None else default_artist
             playback_time = custom_time if custom_time is not None else _derive_playback_time(module)
             output = _output_path(input_path, args.output, multiple).resolve()
-            _convert_one(input_path, output, title, album, artist, playback_time)
+            _convert_one(
+                input_path, output, title, album, artist, playback_time,
+                args.no_echo, args.no_wavesynth,
+            )
         except Exception as error:
             failed += 1
             print(f"error: {input_path}: {error}", file=sys.stderr)

@@ -4,6 +4,9 @@ from chipchune.furnace.enums import MacroCode, MacroItem, MacroType
 from chipchune.furnace.enums import InstrumentType, SNESSusMode, SampleType
 import sys, math, os
 
+FORCE_NO_ECHO = os.environ.get("FURSPC_NO_ECHO") == "1"
+FORCE_NO_WAVESYNTH = os.environ.get("FURSPC_NO_WAVESYNTH") == "1"
+
 if __name__ == "__main__" and os.environ.get("FURSPC_LOWLEVEL") != "1":
     from convert_cli import main
     raise SystemExit(main())
@@ -204,6 +207,9 @@ if echo_on and not echo_used:
             break
 # The 12xx toggle handler is only needed when the song actually uses it.
 echo_toggle_used = echo_toggle_used and echo_used
+if FORCE_NO_ECHO:
+    echo_used = False
+    echo_toggle_used = False
 
 # SNES envelope release paths are only needed when an instrument uses them.
 snes_env_modes = set()
@@ -388,6 +394,8 @@ def ws_update(out, wave1, wave2, pos, stage, direction, effect, speed,
     return out, pos, stage, direction
 
 def wave_synth_is_dynamic(ins):
+    if FORCE_NO_WAVESYNTH:
+        return False
     am = next((f for f in ins.features if isinstance(f, InsFeatureAmiga)), None)
     ws = next((f for f in ins.features if isinstance(f, InsFeatureWaveSynth)), None)
     if not am or not am.use_wave or not ws or not ws.enabled:
